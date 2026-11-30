@@ -33,6 +33,7 @@ import shlex
 import statistics
 import sys
 from collections import Counter, defaultdict, deque
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
@@ -43,10 +44,17 @@ logger = logging.getLogger("improve_agy")
 DEFAULT_BRAINS: tuple[Path, ...] = (
     Path.home() / ".gemini" / "jetski" / "brain",
     Path.home() / ".gemini" / "antigravity" / "brain",
+    Path.home() / ".gemini" / "antigravity-ide" / "brain",
     Path.home() / ".gemini" / "antigravity-cli" / "brain",  # agy CLI sessions, including headless --print runs
 )
 STATE_DIR = Path.home() / ".gemini" / "improve-agy"
 ACTIONS_FILE = STATE_DIR / "actions.md"
+RULES_FILES: tuple[Path, ...] = (
+    Path.home() / ".gemini" / "config" / "AGENTS.md",
+    Path.home() / ".gemini" / "config" / "GEMINI.md",
+    Path.home() / ".gemini" / "GEMINI.md",
+    Path.home() / ".gemini" / "AGENTS.md",
+)
 TRANSCRIPT_REL = Path(".system_generated") / "logs" / "transcript.jsonl"
 TOOLING_MARKER = (
     "Review card for session"  # first line of improve-agy's own labelling prompts; those sessions are skipped
@@ -138,6 +146,7 @@ SHELL_KEYWORDS = frozenset(
     {"for", "while", "until", "if", "do", "then", "else", "elif", "fi", "done", "case", "function"}
 )
 ABS_PATH_RE = re.compile(r"^/[^\s'\"`]+$")
+STARTED_SINCE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})?)?$")
 REDACTIONS = (
     re.compile(r"AIza[0-9A-Za-z_\-]{20,}"),
     re.compile(r"gh[pousr]_[0-9A-Za-z]{20,}"),
@@ -434,6 +443,13 @@ class Session:
         return _tilde(roots.most_common(1)[0][0])
 
 
+def _path_exists(path: Path) -> bool:
+    try:
+        return path.exists()
+    except OSError:
+        return False
+
+
 @functools.lru_cache(maxsize=4096)
 def _workspace_root(directory: Path) -> Path:
     """Walk up from ``directory`` to the nearest ancestor that looks like a project root.
@@ -445,7 +461,7 @@ def _workspace_root(directory: Path) -> Path:
     for candidate in (directory, *directory.parents):
         if candidate in (home, home.parent, Path("/")):
             break
-        if any((candidate / marker).exists() for marker in WORKSPACE_MARKERS):
+        if any(_path_exists(candidate / marker) for marker in WORKSPACE_MARKERS):
             return candidate
     try:
         rel = directory.relative_to(home)
@@ -743,18 +759,53 @@ def _output_excerpt(content: str, limit: int = 320) -> str:
     return _redact(_one_line(" ⏎ ".join(kept[-6:]), limit))
 
 
-def discover_transcripts(brains: list[Path]) -> list[tuple[Path, str]]:
-    """Return (transcript path, brain label) pairs for every conversation under the given brain directories."""
-    found: list[tuple[Path, str]] = []
+def _transcript_mtime_ns(path: Path) -> int:
+    """Return transcript mtime in nanoseconds, or -1 if the file cannot be stat'd."""
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return -1
+
+
+def pick_newest_transcript(candidates: Sequence[tuple[Path, str]]) -> tuple[Path, str] | None:
+    """Return the candidate with the newest mtime; ties go to the earlier entry in ``candidates``."""
+    if not candidates:
+        return None
+    if len(candidates) == 1:
+        return candidates[0]
+    return max(candidates, key=lambda item: _transcript_mtime_ns(item[0]))
+
+
+def find_transcript(conv_id: str, brains: Sequence[Path]) -> Path | None:
+    """Resolve the winning transcript for ``conv_id`` across ``brains`` using the same rule as discovery."""
+    candidates = [
+        (candidate, brain.parent.name) for brain in brains if (candidate := brain / conv_id / TRANSCRIPT_REL).is_file()
+    ]
+    chosen = pick_newest_transcript(candidates)
+    return chosen[0] if chosen is not None else None
+
+
+def discover_transcripts(brains: Sequence[Path]) -> list[tuple[Path, str]]:
+    """Return one (transcript path, brain label) per conversation across ``brains``.
+
+    When a conversation id exists in multiple brains, keep the copy with the newest mtime; ties go to the
+    earlier brain in ``brains``.
+    """
+    by_conv: dict[str, list[tuple[Path, str]]] = defaultdict(list)
     for brain in brains:
         if not brain.is_dir():
             logger.warning("brain directory not found: %s", brain)
             continue
-        label = brain.parent.name  # jetski | antigravity
+        label = brain.parent.name  # jetski | antigravity | antigravity-ide | antigravity-cli
         for conv_dir in brain.iterdir():
             transcript = conv_dir / TRANSCRIPT_REL
             if transcript.is_file():
-                found.append((transcript, label))
+                by_conv[conv_dir.name].append((transcript, label))
+    found: list[tuple[Path, str]] = []
+    for candidates in by_conv.values():
+        chosen = pick_newest_transcript(candidates)
+        if chosen is not None:
+            found.append(chosen)
     return found
 
 
@@ -762,6 +813,7 @@ def load_sessions(args: argparse.Namespace) -> list[Session]:
     """Parse all transcripts and apply window / workspace / kind filters."""
     sessions: list[Session] = []
     since, until = _window(args)
+    started_since = _coerce_started_since(getattr(args, "started_since", None))
     for transcript, label in discover_transcripts(args.brain):
         try:
             session = parse_session(transcript, label)
@@ -776,6 +828,8 @@ def load_sessions(args: argparse.Namespace) -> list[Session]:
             continue
         if until and session.started and session.started > until:
             continue
+        if started_since and (not session.started or session.started < started_since):
+            continue
         if session.kind == "subagent" and args.include_subagents:
             session.kind = "user"  # promote: analyze worker conversations like any other session
         sessions.append(session)  # subagents stay flagged by kind so cost accounting can still see them
@@ -789,6 +843,25 @@ def load_sessions(args: argparse.Namespace) -> list[Session]:
         ]
     sessions.sort(key=lambda s: s.started or datetime.min.replace(tzinfo=UTC))
     return sessions
+
+
+def _parse_started_since(raw: str) -> datetime:
+    """Parse --started-since as local time when naive, or with its explicit offset."""
+    if not STARTED_SINCE_RE.match(raw):
+        raise argparse.ArgumentTypeError(f"invalid date/datetime {raw!r}; expected YYYY-MM-DD or YYYY-MM-DDTHH:MM")
+    try:
+        parsed = datetime.fromisoformat(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"invalid date/datetime {raw!r}; expected YYYY-MM-DD or YYYY-MM-DDTHH:MM"
+        ) from exc
+    return parsed if parsed.tzinfo is not None else parsed.astimezone()
+
+
+def _coerce_started_since(value: datetime | str | None) -> datetime | None:
+    if value is None or isinstance(value, datetime):
+        return value
+    return _parse_started_since(value)
 
 
 def _window(args: argparse.Namespace) -> tuple[datetime | None, datetime | None]:
@@ -827,19 +900,24 @@ def _local_date(ts: datetime, tz: timezone) -> str:
 
 
 class Evidence:
-    """Counter that also remembers a few example sessions per key."""
+    """Counter that also remembers distinct session count and a few example sessions per key."""
 
     def __init__(self) -> None:
         self.counts: Counter[str] = Counter()
+        self.seen: dict[str, set[str]] = defaultdict(set)
         self.examples: dict[str, list[str]] = defaultdict(list)
 
     def add(self, key: str, session: Session) -> None:
         self.counts[key] += 1
+        self.seen[key].add(session.conv_id)
         if session.short_id not in self.examples[key] and len(self.examples[key]) < EXAMPLE_SESSIONS:
             self.examples[key].append(session.short_id)
 
     def top(self, n: int) -> list[dict[str, Any]]:
-        return [{"key": k, "count": c, "sessions": self.examples[k]} for k, c in self.counts.most_common(n)]
+        return [
+            {"key": k, "count": c, "session_count": len(self.seen[k]), "sessions": self.examples[k]}
+            for k, c in self.counts.most_common(n)
+        ]
 
 
 def aggregate(sessions: list[Session]) -> dict[str, Any]:
@@ -1004,6 +1082,7 @@ def aggregate(sessions: list[Session]) -> dict[str, Any]:
             "median_user_messages": statistics.median(len(s.user_messages) for s in users) if users else 0,
             "max_autonomous_streak": max((s.max_streak for s in users), default=0),
         },
+        "roi": _compute_roi(users, subagents),
         "friction": friction_totals,
         "friction_rates": {
             "corrections_per_100_user_msgs": _rate(friction_totals["corrections"], total_user_msgs, 100),
@@ -1033,6 +1112,45 @@ def aggregate(sessions: list[Session]) -> dict[str, Any]:
         "retries_by_tool": retried.top(10),
         "sandbox_targets": sandbox_targets.top(10),
         "api_error_codes": dict(api_codes.most_common(10)),
+    }
+
+
+def _compute_roi(users: list[Session], subagents: list[Session]) -> dict[str, Any]:
+    """Compute rule-token ROI constants across main and subagent sessions in the window."""
+    turns_main = sum(s.agent_turns for s in users)
+    turns_sub = sum(s.agent_turns for s in subagents)
+    main_context = sum(s.input_tokens + s.cache_read_tokens for s in users)
+    sub_context = sum(s.input_tokens + s.cache_read_tokens for s in subagents)
+    total_turns = turns_main + turns_sub
+    total_context = main_context + sub_context
+    ctx_per_main_turn = round(main_context / turns_main) if turns_main else 0
+    raw_factor = total_turns / ctx_per_main_turn if ctx_per_main_turn else 0.0
+    factor = round(raw_factor, 6) if ctx_per_main_turn else 0
+    rules_files: list[dict[str, Any]] = []
+    for path in RULES_FILES:
+        try:
+            if not path.is_file():
+                continue
+            size = path.stat().st_size
+        except OSError:
+            continue
+        approx_tokens = round(size / 4)
+        share_pct = round(approx_tokens * total_turns / total_context * 100, 2) if total_context else 0.0
+        rules_files.append(
+            {
+                "path": _tilde(path),
+                "bytes": size,
+                "approx_tokens": approx_tokens,
+                "context_share_pct": share_pct,
+                "break_even_events": round(approx_tokens * raw_factor, 1),
+            }
+        )
+    return {
+        "agent_turns_main": turns_main,
+        "agent_turns_subagent": turns_sub,
+        "context_tokens_per_main_turn": ctx_per_main_turn,
+        "break_even_factor": factor,
+        "rules_files": rules_files,
     }
 
 
@@ -1092,7 +1210,12 @@ def _table(headers: list[str], rows: list[list[Any]]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _evidence_rows(items: list[dict[str, Any]]) -> list[list[Any]]:
+def _evidence_rows(items: list[dict[str, Any]], *, include_sessions: bool = False) -> list[list[Any]]:
+    if include_sessions:
+        return [
+            [item["key"], item["count"], item["session_count"], ", ".join(f"`{x}`" for x in item["sessions"])]
+            for item in items
+        ]
     return [[item["key"], item["count"], ", ".join(f"`{x}`" for x in item["sessions"])] for item in items]
 
 
@@ -1114,13 +1237,28 @@ def render_digest(
         f"Generated {summary['generated_at']} · timezone {summary['timezone']} · brains: "
         f"{', '.join(_tilde(b) for b in args.brain)}\n"
     )
+    started_since = _coerce_started_since(getattr(args, "started_since", None))
+    started_note = (
+        f" · sessions started since {started_since.astimezone().strftime('%Y-%m-%d %H:%M')}" if started_since else ""
+    )
     out.append(
         f"Coverage: **{cov['sessions']} user sessions** ({cov['subagent_sessions']} subagent/worker sessions "
         f"{'included' if args.include_subagents else 'excluded from stats, counted in cost'}), "
-        f"{cov['first_day']} → {cov['last_day']}, {cov['active_days']} active days.\n"
+        f"{cov['first_day']} → {cov['last_day']}, {cov['active_days']} active days{started_note}.\n"
     )
 
     out.append(heading("At a glance"))
+    roi = summary["roi"]
+    rule_rows = [
+        [
+            "Always-loaded rules",
+            (
+                f"{r['path']} {_fmt_int(r['bytes'])} bytes ≈ {_fmt_int(r['approx_tokens'])} tokens · "
+                f"{r['context_share_pct']}% of context read · break-even ≈ {r['break_even_events']} failed calls"
+            ),
+        ]
+        for r in roi["rules_files"]
+    ]
     out.append(
         _table(
             ["Metric", "Value"],
@@ -1147,6 +1285,16 @@ def render_digest(
                 ],
                 ["Files edited / commits", f"{tot['files_edited']} / {tot['commits']}"],
                 ["Longest autonomous streak (tool calls between user turns)", tot["max_autonomous_streak"]],
+                [
+                    "Agent turns, main + subagent",
+                    f"{_fmt_int(roi['agent_turns_main'])} + {_fmt_int(roi['agent_turns_subagent'])}",
+                ],
+                ["Context tokens per main-session turn", _fmt_int(roi["context_tokens_per_main_turn"])],
+                [
+                    "ROI break-even factor",
+                    f"{roi['break_even_factor']:.4g} failed calls per added rule token (window of this length)",
+                ],
+                *rule_rows,
             ],
         )
     )
@@ -1212,7 +1360,10 @@ def render_digest(
     )
     out.append(
         "\nFailing verification commands after edits:\n\n"
-        + _table(["Check", "Failures", "Example sessions"], _evidence_rows(dl["failing_checks"]))
+        + _table(
+            ["Check", "Failures", "Sessions", "Example sessions"],
+            _evidence_rows(dl["failing_checks"], include_sessions=True),
+        )
     )
     out.append(
         "\nSessions that needed ≥ 3 consecutive fix attempts:\n\n"
@@ -1223,11 +1374,17 @@ def render_digest(
     )
     out.append(
         "\nTool errors (normalized):\n\n"
-        + _table(["Error", "Count", "Example sessions"], _evidence_rows(summary["top_errors"]))
+        + _table(
+            ["Error", "Count", "Sessions", "Example sessions"],
+            _evidence_rows(summary["top_errors"], include_sessions=True),
+        )
     )
     out.append(
         "\nFailing commands:\n\n"
-        + _table(["Command", "Failures", "Example sessions"], _evidence_rows(summary["top_failed_commands"]))
+        + _table(
+            ["Command", "Failures", "Sessions", "Example sessions"],
+            _evidence_rows(summary["top_failed_commands"], include_sessions=True),
+        )
     )
     out.append(
         "\nCommands failing ≥2× inside one session:\n\n"
@@ -1235,11 +1392,17 @@ def render_digest(
     )
     out.append(
         "\nIdentical consecutive calls (retries) by tool:\n\n"
-        + _table(["Tool", "Retries", "Example sessions"], _evidence_rows(summary["retries_by_tool"]))
+        + _table(
+            ["Tool", "Retries", "Sessions", "Example sessions"],
+            _evidence_rows(summary["retries_by_tool"], include_sessions=True),
+        )
     )
     out.append(
         "\nSandbox / permission blocks by target:\n\n"
-        + _table(["Target", "Blocks", "Example sessions"], _evidence_rows(summary["sandbox_targets"]))
+        + _table(
+            ["Target", "Blocks", "Sessions", "Example sessions"],
+            _evidence_rows(summary["sandbox_targets"], include_sessions=True),
+        )
     )
     if summary["api_error_codes"]:
         out.append(
@@ -1476,13 +1639,15 @@ def save_snapshot(summary: dict[str, Any], args: argparse.Namespace) -> dict[str
     """Persist this run's summary and compute deltas against the previous snapshot with the same window.
 
     Snapshots are only comparable when they cover the same population, so filtered runs (``--workspace``,
-    ``--since``/``--until``, ``--include-subagents``, custom ``--brain``) neither write nor read a baseline.
+    ``--since``/``--until``, ``--started-since``, ``--include-subagents``, custom ``--brain``) neither write nor read
+    a baseline.
     """
     filters = [
         name
         for name, active in (
             ("--workspace", args.workspace),
             ("--since/--until", args.since or args.until),
+            ("--started-since", getattr(args, "started_since", None)),
             ("--include-subagents", args.include_subagents),
             ("--brain", args.brain_overridden),
         )
@@ -1551,6 +1716,11 @@ def build_parser() -> argparse.ArgumentParser:
     common.add_argument("--days", type=int, default=None, help="look-back window in days (0 = all time; default 30)")
     common.add_argument("--since", help="start date YYYY-MM-DD (overrides --days)")
     common.add_argument("--until", help="end date YYYY-MM-DD (inclusive)")
+    common.add_argument(
+        "--started-since",
+        type=_parse_started_since,
+        help="keep only sessions whose first step is at or after this local date or datetime (YYYY-MM-DD[THH:MM])",
+    )
     common.add_argument("--brain", type=Path, action="append", help="brain directory to scan (repeatable)")
     common.add_argument("--workspace", help="only sessions whose inferred workspace contains this text")
     common.add_argument(

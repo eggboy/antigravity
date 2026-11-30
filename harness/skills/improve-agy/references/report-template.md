@@ -10,6 +10,7 @@ only. Evidence: [digest.md]({path}) · [summary.json]({path}).
 | | |
 |---|---|
 | Evidence | {count} ({rate}) in `{conv}`, `{conv}`, `{conv}` — “{redacted excerpt ≤ 200 chars}” · precision: exact / judged / both |
+| ROI | {events} events in {sessions} sessions · {net tokens} tokens · break-even {n} events · needed effect {p}% (or n/a) |
 | Fix | see snippet below |
 | Verify | `{metric}` {now} → {target} on the next run |
 | Effort | S / M / L |
@@ -20,7 +21,8 @@ only. Evidence: [digest.md]({path}) · [summary.json]({path}).
 
 ### 2. …
 
-(3–7 items, ordered by payoff. A follow-up on an unresolved previous action comes first.)
+(3–7 items, fewer when the ROI gate leaves fewer, ordered by payoff. A follow-up on an unresolved previous action
+comes first.)
 
 ## What is working
 
@@ -62,5 +64,6 @@ One line each on the top causes behind the signals that are above threshold (fro
 
 ## Also noticed
 
-Observations without a clear fix or without a verification metric, and the false positives you discarded (so the
+Observations without a clear fix or without a verification metric, items below the ROI gate with their numbers, and
+the false positives you discarded (so the
 next run can tune the heuristics).

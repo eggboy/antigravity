@@ -9,7 +9,7 @@ Args (JSON object passed as ``Args``):
     packets_dir      directory produced by ``review_cards.py packets``
     cards_dir        where to write <conv_id>.json cards (then run ``review_cards.py ingest <cards_dir>``)
     model            agent tier: flash (default), flash_lite, pro, inherit
-    max_concurrency  parallel agents (default 6)
+    max_concurrency  parallel agents (default 4)
     timeout_seconds  per-card time limit (default 300)
 """
 
@@ -23,7 +23,7 @@ from advanced import parallel, with_timeout
 packets_dir = args["packets_dir"]
 cards_dir = args["cards_dir"]
 model = args.get("model", "flash")
-max_concurrency = int(args.get("max_concurrency", 6))
+max_concurrency = int(args.get("max_concurrency", 4))
 timeout_seconds = int(args.get("timeout_seconds", 300))
 
 

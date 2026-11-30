@@ -33,7 +33,9 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 from collections import Counter, defaultdict
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import UTC, datetime
 from pathlib import Path
@@ -49,6 +51,7 @@ PROMPT_PATH = SCRIPT_DIR.parent / "references" / "review-card-prompt.md"
 CARDS_DIR = core.STATE_DIR / "cards"
 READ_CHURN = core.READ_CHURN_MIN
 EDIT_CHURN = core.EDIT_CHURN_MIN
+DEFAULT_LABEL_MODEL = "gemini-flash-next"
 
 TRIVIAL_MAX_USER_TURNS = 1  # sessions with <= 1 user turn ...
 TRIVIAL_MAX_ACTIVE_SECONDS = 180  # ... and under 3 active minutes are not labelled
@@ -320,12 +323,9 @@ def validate(value: Any, schema: dict[str, Any], path: str = "$") -> list[str]:
     return problems
 
 
-def find_transcript(conv_id: str, brains: list[Path]) -> Path | None:
-    for brain in brains:
-        candidate = brain / conv_id / core.TRANSCRIPT_REL
-        if candidate.is_file():
-            return candidate
-    return None
+def find_transcript(conv_id: str, brains: Sequence[Path]) -> Path | None:
+    """Resolve the winning transcript for ``conv_id`` across ``brains``."""
+    return core.find_transcript(conv_id, brains)
 
 
 def ingest(args: argparse.Namespace) -> str:
@@ -409,13 +409,28 @@ def _denied_actions(stdout: str) -> str:
         return ""
 
 
-def label_one(packet: dict[str, Any], packets_dir: Path, out_dir: Path, prompt: str, args: argparse.Namespace) -> str:
+class _InvalidModelError(RuntimeError):
+    """Raised when agy rejects the requested --model."""
+
+
+def _label_one(
+    packet: dict[str, Any],
+    packets_dir: Path,
+    out_dir: Path,
+    prompt: str,
+    args: argparse.Namespace,
+    abort: threading.Event | None = None,
+) -> tuple[bool, str]:
+    if abort is not None and abort.is_set():
+        return False, ""
     conv_id = packet["conv_id"]
     text = (packets_dir / packet["file"]).read_text(encoding="utf-8")
     full_prompt = f"{core.TOOLING_MARKER} {conv_id}\n\n{prompt}\n\nPACKET:\n{text}"
     retry_suffix = "\n\nYour previous attempt produced no JSON. Do not call tools. Reply with the JSON object only."
     last = ""
     for attempt in (1, 2):
+        if abort is not None and abort.is_set():
+            return False, ""
         cmd = [
             args.agy, "--print", full_prompt + (retry_suffix if attempt == 2 else ""), "--output-format", "json",
             "--json-schema", str(SCHEMA_PATH), "--model", args.model, "--disable-slash-commands",
@@ -426,6 +441,10 @@ def label_one(packet: dict[str, Any], packets_dir: Path, out_dir: Path, prompt: 
             cmd += ["--print-timeout", args.print_timeout]
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=args.timeout)
         if proc.returncode != 0:
+            if "invalid model selection" in f"{proc.stderr}\n{proc.stdout}".lower():
+                if abort is not None:
+                    abort.set()
+                raise _InvalidModelError(args.model)
             last = f"agy exited {proc.returncode}: {core._one_line(proc.stderr or proc.stdout, 200)}"
             continue
         card = _extract_json_object(proc.stdout)
@@ -433,10 +452,14 @@ def label_one(packet: dict[str, Any], packets_dir: Path, out_dir: Path, prompt: 
             card["conv_id"] = conv_id
             payload = {"card": card, "model": args.model, "source": packet.get("source")}
             (out_dir / f"{conv_id}.json").write_text(json.dumps(payload, indent=1) + "\n", encoding="utf-8")
-            return f"{conv_id[:8]}: ok" + (" (retry)" if attempt == 2 else "")
+            return True, f"{conv_id[:8]}: ok" + (" (retry)" if attempt == 2 else "")
         denied = _denied_actions(proc.stdout)
         last = "no JSON card in agy output" + (f" (denied tool calls: {denied})" if denied else "")
-    return f"{conv_id[:8]}: {last}"
+    return False, f"{conv_id[:8]}: {last}"
+
+
+def label_one(packet: dict[str, Any], packets_dir: Path, out_dir: Path, prompt: str, args: argparse.Namespace) -> str:
+    return _label_one(packet, packets_dir, out_dir, prompt, args)[1]
 
 
 def card_file_is_current(path: Path, source: dict[str, int] | None) -> bool:
@@ -466,20 +489,20 @@ def _acquire_lock() -> str | None:
     return None
 
 
-def label(args: argparse.Namespace) -> str:
+def label(args: argparse.Namespace) -> tuple[str, int]:
     """Label every packet in the index with ``agy --print`` (parallel), writing cards to ``--out``."""
     if shutil.which(args.agy) is None:
-        return f"{args.agy} not found on PATH; label inside the agent with the run_workflow fan-out instead\n"
+        return f"{args.agy} not found on PATH; label inside the agent with the run_workflow fan-out instead\n", 1
     blocked = _acquire_lock()
     if blocked:
-        return blocked
+        return blocked, 1
     try:
         return _label_all(args)
     finally:
         LOCK_FILE.unlink(missing_ok=True)
 
 
-def _label_all(args: argparse.Namespace) -> str:
+def _label_all(args: argparse.Namespace) -> tuple[str, int]:
     index = json.loads((args.packets / "index.json").read_text(encoding="utf-8"))
     prompt = PROMPT_PATH.read_text(encoding="utf-8")
     args.out.mkdir(parents=True, exist_ok=True)
@@ -489,15 +512,42 @@ def _label_all(args: argparse.Namespace) -> str:
         if args.force or not card_file_is_current(args.out / f"{p['conv_id']}.json", p.get("source"))
     ]
     lines = [f"labelling {len(todo)} packet(s) with {args.agy} --print, {args.jobs} in parallel, model {args.model}"]
+    abort = threading.Event()
+    produced = 0
+    failed = 0
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
-        futures = [pool.submit(label_one, p, args.packets, args.out, prompt, args) for p in todo]
+        futures = [pool.submit(_label_one, p, args.packets, args.out, prompt, args, abort) for p in todo]
         for future in as_completed(futures):
+            if future.cancelled():
+                continue
             try:
-                lines.append(future.result())
+                ok, line = future.result()
+            except _InvalidModelError:
+                abort.set()
+                for f in futures:
+                    f.cancel()
+                break
             except (subprocess.TimeoutExpired, OSError) as exc:
+                failed += 1
                 lines.append(f"labelling failed: {exc}")
+                continue
+            if abort.is_set() and not line:
+                continue
+            lines.append(line)
+            if ok:
+                produced += 1
+            else:
+                failed += 1
+    if abort.is_set():
+        sys.stderr.write(
+            f"label: agy does not accept --model {args.model}; run 'agy models' and pass --model <id>\n"
+        )
+        return "\n".join(lines) + "\n", 1
+    if todo and produced == 0:
+        sys.stderr.write(f"label: no card produced ({failed} packet(s) failed)\n")
+        return "\n".join(lines) + "\n", 1
     lines.append(f"done; now run: review_cards.py ingest {args.out} --index {args.packets / 'index.json'}")
-    return "\n".join(lines) + "\n"
+    return "\n".join(lines) + "\n", 0
 
 
 # --------------------------------------------------------------------------------------------------------------------
@@ -774,9 +824,13 @@ def build_parser() -> argparse.ArgumentParser:
     lab.add_argument("--out", type=Path, required=True)
     lab.add_argument("--runner", choices=["agy"], default="agy")
     lab.add_argument("--agy", default="agy", help="agy binary")
-    lab.add_argument("--model", default="gemini-3.8-flash-low", help="measured: ~14 s/card, same depth as flash-next")
+    lab.add_argument(
+        "--model",
+        default=DEFAULT_LABEL_MODEL,
+        help="measured 2026-11-20: ~160 s per card at 4 parallel (default: %(default)s)",
+    )
     lab.add_argument("--effort", default=None, help="reasoning effort flag, only for models that accept it")
-    lab.add_argument("--jobs", type=int, default=8)
+    lab.add_argument("--jobs", type=int, default=4, help="parallel agy processes (default: %(default)s)")
     lab.add_argument("--timeout", type=int, default=600, help="seconds per packet")
     lab.add_argument("--print-timeout", default="5m", help="agy --print-timeout value")
     lab.add_argument("--force", action="store_true")
@@ -790,6 +844,7 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.DEBUG if getattr(args, "verbose", False) else logging.WARNING)
     if hasattr(args, "brain"):
         args.brain = args.brain or [b for b in core.DEFAULT_BRAINS if b.is_dir()] or list(core.DEFAULT_BRAINS)
+    rc = 0
     if args.mode == "packets":
         text = write_packets(args)
     elif args.mode == "ingest":
@@ -798,11 +853,11 @@ def main(argv: list[str] | None = None) -> int:
             args.index = guess if guess.is_file() else None
         text = ingest(args)
     elif args.mode == "label":
-        text = label(args)
+        text, rc = label(args)
     else:
         text = status(args)
     sys.stdout.write(text)
-    return 0
+    return rc
 
 
 if __name__ == "__main__":

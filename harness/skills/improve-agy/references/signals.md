@@ -14,14 +14,17 @@ the trend in digest section 9 over absolute values.
 - [Context and cost pressure (section 6)](#context-and-cost-pressure-section-6)
 - [Placement context (section 7)](#placement-context-section-7)
 - [Judged evidence: review cards (section 8)](#judged-evidence-review-cards-section-8)
+- [ROI constants (section 1)](#roi-constants-section-1)
 - [Known blind spots](#known-blind-spots)
 
 ## Source data
 
 - One session = one `<brain>/<conversation-id>/.system_generated/logs/transcript.jsonl` (compact transcript).
-  Brains scanned by default: `~/.gemini/jetski/brain`, `~/.gemini/antigravity/brain` and
-  `~/.gemini/antigravity-cli/brain` (agy CLI sessions; improve-agy's own headless labelling runs land here and are
-  excluded as `tooling` by their first line).
+  Brains scanned by default: `~/.gemini/jetski/brain`, `~/.gemini/antigravity/brain`,
+  `~/.gemini/antigravity-ide/brain` and `~/.gemini/antigravity-cli/brain` (agy CLI sessions; improve-agy's own
+  headless labelling runs land here and are excluded as `tooling` by their first line). When the same conversation id
+  appears in more than one brain, the copy with the newest mtime wins (ties go to the earlier brain in the default
+  list).
 - Step types used: `USER_INPUT` (user turn), `PLANNER_RESPONSE` (agent turn; carries `tool_calls` and
   `input_tokens` / `output_tokens` / `cache_read_tokens`), `GENERIC` from source `MODEL` (tool output),
   `CHECKPOINT` (context compaction), `ERROR_MESSAGE` (API error), `SYSTEM_MESSAGE` (inter-agent messages).
@@ -29,7 +32,8 @@ the trend in digest section 9 over absolute values.
   background task or a missing output cannot shift later pairings).
 - Timezone comes from `The current local time is: …+08:00` in the first user turn; UTC if absent.
 - Window: a session is in the window when its **last** step falls inside `--days` / `--since`; a long session that
-  started earlier is included whole.
+  started earlier is included whole. `--since` and `--until` are UTC dates. `--started-since` (local time) keeps only
+  sessions whose first step is at or after it; use it to count what happened under a rule.
 
 ## Session classification
 
@@ -70,8 +74,9 @@ failing verification commands with example sessions, and the sessions that neede
 Section 6 ends with the pressure signals: pasted-log turns, peak context, turn latency, late-growth sessions, read
 and edit churn by file, slow sessions.
 
-Every table in section 3 lists up to three example sessions per cause; quote them in the Evidence field and use
-`session <id>` only when the cause is still unclear.
+Every table in section 3 gives the distinct sessions per cause (the `Sessions` column, `session_count` in
+`summary.json`) and up to three example sessions; quote them in the Evidence field and use `session <id>` only when
+the cause is still unclear.
 
 ## Correction excerpts (section 4)
 
@@ -135,6 +140,36 @@ Blocker taxonomy and default fixes:
 Reading the two layers together: deterministic counts say *how often*; cards say *why* and *what the user already
 asked for*. An item needs both unless the deterministic signal alone is unambiguous (e.g. the same command blocked
 by the sandbox in 10 sessions).
+
+## ROI constants (section 1)
+
+Section 1 prints what the ROI gate in SKILL.md needs; `summary.json` carries the same numbers under `roi`.
+
+| Row | Computation |
+|---|---|
+| Agent turns, main + subagent | `PLANNER_RESPONSE` steps of the window's user sessions and subagent sessions |
+| Context tokens per main-session turn | (input + cache-read tokens) ÷ agent turns, user sessions |
+| ROI break-even factor | (main + subagent turns) ÷ context tokens per main-session turn |
+| Always-loaded rules | Each global rules file found: bytes, tokens ≈ bytes ÷ 4, share of all context tokens read, break-even events = tokens × factor |
+
+Reading: one added token is re-read on every turn of the window, and one avoided failed call saves one turn's
+context. The factor is the number of failed calls a rule has to avoid, per added token, over a window of the same
+length. Subagents load the same rules, so their turns are on the cost side, but the default digest leaves their
+events out. The gate therefore takes its counts and its factor from an `--include-subagents` run: every session
+counts as main there (the row reads `N + 0`) and the context average covers all of them.
+
+Thresholds: in the 2026-11 cohort scan, target events fell 42–91% after new specific rules landed in the global file
+(paths 83–91%, sandbox blocks 79–82%, failed commands 54–62%, polling 42–51%; a before/after comparison, so the work
+mix moved too). A rule that needs ≤ 25% keeps a margin of 1.7× or more against the weakest of those. A rewording of
+an existing rule has no measured effect yet.
+
+Worked example (30 days to 2026-11-20, `--include-subagents`, factor 0.1069): a 216-byte line is +54 tokens,
+break-even 5.8 events. Its target event occurred 127 times in 69 sessions, so the needed effect is 5%: propose. A
+55-byte bypass entry for `git -C` (+14 tokens, break-even 1.5, 8 events) passes the arithmetic and still fails the
+gate: the sandbox blocks only 8 of the 144 sandboxed `git -C` runs, and the entry would send the other 136 to
+approval prompts.
+
+The gate does not price output tokens, latency or approval prompts saved, nor the attention a longer file costs.
 
 ## Known blind spots
 

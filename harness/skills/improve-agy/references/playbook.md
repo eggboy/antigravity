@@ -56,7 +56,8 @@ metric that should move. The item format itself is defined in SKILL.md ("Output 
 
 ## Rule snippet template
 
-Give rules in this form so the user can paste them unchanged:
+Give rules in this form so the user can paste them unchanged, and state the net token change next to the snippet
+(bytes added − bytes removed, ÷ 4; show the line it replaces when it replaces one):
 
 ```markdown
 ## <Topic> (added <YYYY-MM-DD> from improve-agy)

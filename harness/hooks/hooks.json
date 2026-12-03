@@ -30,5 +30,21 @@
         "timeout": 300
       }
     ]
+  },
+  "destructive-cmd-guard": {
+    "enabled": false,
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "prompt",
+            "prompt": "Block any command that deletes production data or force-pushes to main.",
+            "model": "flash",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
   }
 }

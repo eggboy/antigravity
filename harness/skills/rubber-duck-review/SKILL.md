@@ -2,25 +2,35 @@
 name: rubber-duck-review
 description: >-
   Get an independent critique of a plan, design, diff, or test set from a
-  rubber-duck critic that runs on a different model family than this session
-  (Gemini 4 Argon when this session is Claude; Claude Opus when this session is
-  Gemini) in a fresh context window with no memory of this conversation. Use
-  when the user says "rubber duck", "second opinion", "critique this", or runs
-  /rubber-duck-review, and at high-leverage checkpoints on non-trivial work:
-  after planning and before implementing, mid-way through a complex multi-file
-  change, after writing tests, or after two failed attempts at the same
-  problem. Skip it for small, well-understood edits.
+  single-use rubber-duck critic that runs on a different model family than the
+  author of the work, in a fresh context window. Use when the user says "rubber
+  duck", "second opinion", "critique this", or runs /rubber-duck-review, and at
+  checkpoints on non-trivial work such as after planning, mid-way through a
+  multi-file change, after writing tests, or after two failed attempts at the
+  same problem. DO NOT use for small, well-understood edits.
+compatibility: >-
+  Requires Antigravity or Jetski with the swarm tool and the persona file
+  ~/.gemini/config/agents/rubber-duck.md. Without swarm, it reviews
+  Claude-written targets only.
 ---
 
 # Rubber-duck review (cross-model, zero-context critic)
 
-The critic is a single-use swarm worker pinned to a model from the other
-family. It starts with an empty context window, reads only what it can find on
-disk, posts one critique, and is killed. It never sees this conversation, your
-reasoning, or an earlier critic's reply. Its value comes from what it does not
-know: an auditor that catches unstated assumptions has to arrive without them.
-This skill is the user's standing instruction to pin the critic's model, which
-satisfies the swarm rule "pick another model only when the user asks".
+The critic is a single-use swarm worker pinned to a model from a different
+family than the model that wrote the work under review. It starts with an
+empty context window, reads only what it can find on disk, posts one critique,
+and is killed. It never sees this conversation, your reasoning, or an earlier
+critic's reply. Its value comes from what it does not know: an auditor that
+catches unstated assumptions has to arrive without them. This skill is the
+user's standing instruction to pin the critic's model, which satisfies the
+swarm rule "pick another model only when the user asks".
+
+The workflow has four steps, and §0 applies to all of them:
+
+1. Pick the critic model from the family that did not write the target (§1).
+2. Put the review target and the user's request on disk (§2).
+3. Spawn one critic from the brief template and end your turn (§3).
+4. Read the critique, check the critic's model, kill the critic, act (§4).
 
 ## 0. The no-context rule
 
@@ -49,21 +59,34 @@ user asks for the strictest audit, omit this too and pass paths only.
 
 ## 1. Pick the critic model
 
-| This session runs | Critic model | Fallback |
+Pick by who wrote the review target.
+
+| The review target was written by | Critic model | Fallback |
 | :--- | :--- | :--- |
-| Claude (Opus, Fable) | `gemini-launch-candidate-high` (Gemini 4 Argon) | `gemini-4-carbon-high` |
-| Gemini (any) | `opus-5.5-high` | `fable-5.1-high` |
+| A Gemini model: a `swe` worker, another Gemini worker or subagent, or you in a Gemini session | `opus-5.5-high` | `fable-5.2-high` |
+| A Claude model: you in a Claude session, or a Claude worker | `gemini-4-neon-high` | `hydrogen-l-tf-xhigh` |
 
-You know which family you are; ignore the Antigravity/Jetski product persona
-when answering that. If a `[quota]` system message has appeared in this
-conversation, it names your exact model (for example `fable-5.1-max`).
-`swarm{action:"status"}` does not show the coordinator's model, so do not rely
-on it for this. Never pin the critic to your own family: a different set of
-blind spots is the whole point.
+Find the author first:
 
-If `swarm{action:"models"}` shows the critic at 0% quota, use the fallback. If
-both are out, tell the user and skip the review (Copilot also skips when no
-suitable model is available).
+- A swarm worker ran on the `model` in the `added` result of its `add` call;
+  `swarm{action:"status"}` lists each worker with its model.
+- An `invoke_subagent` worker ran on Gemini when you passed `pro`, `flash` or
+  `flash_lite`, and on your own model when you passed `inherit` or nothing.
+- Files you edited yourself are yours. You know which family you are; ignore
+  the Antigravity/Jetski product persona when answering that. If a `[quota]`
+  system message has appeared in this conversation, it names your exact model
+  (for example `fable-5.2-xhigh`). `swarm{action:"status"}` does not show the
+  coordinator's model, so do not rely on it for this.
+- Mixed target: the author of the code (source, tests, IaC, scripts) decides.
+- Nothing in this session wrote it (the user's own files, code that predates
+  the session): treat it as yours.
+
+Never pin the critic to the author's family: a different set of blind spots is
+the whole point. If `add` rejects the critic's ID, use the fallback. If
+`swarm{action:"models"}` shows the critic at 0% quota, use the fallback only
+when it draws on another pool: Neon and Hydrogen have separate pools, Opus and
+Fable share one. If no model is left, tell the user and skip the review
+(Copilot also skips when no suitable model is available).
 
 ## 2. Put the target on disk
 
@@ -97,8 +120,10 @@ swarm{action:"add", name:"duck-<checkpoint>", model:"<critic>", workspace:"inher
       /Users/jayleeg/.gemini/config/agents/rubber-duck.md and follow it as your
       persona and rules. You have no history with this task and must not
       acquire any: do not call read_board, and act only on this brief. Never
-      edit files or run commands that change anything. Do not load language
-      style or best-practice skills; rubber-duck.md's 'What to Avoid' wins.
+      edit files or run commands that change anything. Do not call swarm; when
+      a [quota] message arrives, keep working on the model you were given. Do
+      not load language style or best-practice skills; rubber-duck.md's 'What
+      to Avoid' wins.
       For any path under .../brain/, use read_file (your shell cannot reach it).
       Review: <exact file paths, or 'the changes in <repo path>: run git status
       and git diff HEAD, and read any untracked files git status lists'>.
@@ -110,7 +135,10 @@ swarm{action:"add", name:"duck-<checkpoint>", model:"<critic>", workspace:"inher
 
 `<checkpoint>` names the moment, not the task: `duck-plan`, `duck-impl`,
 `duck-tests`, `duck-stuck`. Killed names cannot be reused, so a second review
-at the same checkpoint is `duck-plan-2`. Do not pass `fork`.
+at the same checkpoint is `duck-plan-2`.
+
+Check the `model` in the `added` result. If it is in the author's family, kill
+that critic and add a new one with the right model.
 
 Then end your turn. The worker starts on the brief immediately and its reply
 (an `@coordinator` post) wakes you. `post_message`, `read_board` and
@@ -122,9 +150,12 @@ One-worker swarm: no narrator, no monitor, no title. Do not load the full
 ## 4. Read the critique, kill the critic, act
 
 `read_board{since:<last seq you saw>}`, then in the same turn
-`swarm{action:"kill", name:"duck-<checkpoint>"}`. The critic is finished. A
-follow-up question would go to a reviewer that has now read its own first
-answer; if you need a second opinion on the same checkpoint, spawn a new one.
+`swarm{action:"status"}` and `swarm{action:"kill", name:"duck-<checkpoint>"}`.
+If status shows the critic on a model from the author's family (a worker can
+switch its own model), discard the critique and spawn a new critic. Otherwise
+the critic is finished. A follow-up question would go to a reviewer that has
+now read its own first answer; if you need a second opinion on the same
+checkpoint, spawn a new one.
 
 Fix Blocking issues before continuing, decide on Non-blocking ones, note
 Suggestions. Tell the user in one or two sentences what the critique found and
@@ -153,10 +184,14 @@ beyond the working directory.
   A global rule that loads language style skills on "review" can still fire;
   the brief asks the critic not to, and rubber-duck.md's "What to Avoid"
   filters the output. The brief, not a sandbox, is what keeps it read-only.
+- A worker can switch its own model with `swarm{action:"model"}`, and a
+  `[quota]` message invites it to. The brief forbids it and nothing enforces
+  it; the status check in §4 catches it.
 
 ## Fallback without the swarm tool
 
-If `swarm` is not in your tool list, use
+If `swarm` is not in your tool list and the review target was written by
+Claude, use
 
 ```
 invoke_subagent{TypeName:"rubber-duck", Model:"pro",
@@ -166,6 +201,7 @@ invoke_subagent{TypeName:"rubber-duck", Model:"pro",
                 [User request, verbatim: <scratch>/user-request.md]"}
 ```
 
-Nothing else goes in `Prompt`. That is Gemini 3.1 Pro and works in one
-direction only (useful when this session is Claude). Each call is a fresh
-context, so the single-use rule is automatic.
+Nothing else goes in `Prompt`. `pro` is a Gemini model, so this path covers
+Claude-written targets only. For a Gemini-written target there is no
+cross-family critic without `swarm`: tell the user and skip the review. Each
+call is a fresh context, so the single-use rule is automatic.

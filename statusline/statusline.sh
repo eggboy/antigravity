@@ -34,8 +34,9 @@ CYCLE_MODE=\(.cycle_mode // "")
 QUOTA_PCT=\(if $final_quota?.remaining_fraction != null then ($final_quota.remaining_fraction * 100 | floor) else "" end)
 QUOTA_AMT=\($final_quota?.remaining_amount // "")
 QUOTA_RESET=\($final_quota?.reset_in_seconds // "")
+ARTIFACTS_COUNT=\(if (.artifact_count? // null | type) == "number" then (.artifact_count | floor) else "" end)
 COLS=\(.terminal_width // 80)"
-' 2>/dev/null || echo "STATE='idle' CWD='' USED_PCT=0 IN_TOKENS='' OUT_TOKENS='' VCS_BRANCH='' VCS_CLIENT='' VCS_DIRTY=false MODEL_NAME='' MODEL_ID='' CYCLE_MODE='' QUOTA_PCT='' QUOTA_AMT='' QUOTA_RESET='' COLS=80")"
+' 2>/dev/null || echo "STATE='idle' CWD='' USED_PCT=0 IN_TOKENS='' OUT_TOKENS='' VCS_BRANCH='' VCS_CLIENT='' VCS_DIRTY=false MODEL_NAME='' MODEL_ID='' CYCLE_MODE='' QUOTA_PCT='' QUOTA_AMT='' QUOTA_RESET='' ARTIFACTS_COUNT='' COLS=80")"
 
 USED_PCT_FMT="$(printf "%.2f" "$USED_PCT")"
 
@@ -124,9 +125,17 @@ fi
 
 DIR_FMT=""
 if [[ -n "$CWD_DISPLAY" && -n "$BRANCH_DISPLAY" ]]; then
-  DIR_FMT="\033[36m$CWD_DISPLAY\033[0m \033[90m[\033[0m\033[34m⎇  $BRANCH_DISPLAY\033[0m\033[90m]\033[0m"
+  DIR_FMT="\033[37m$CWD_DISPLAY\033[0m \033[37m[⎇  $BRANCH_DISPLAY]\033[0m"
 elif [[ -n "$CWD_DISPLAY" ]]; then
-  DIR_FMT="\033[36m$CWD_DISPLAY\033[0m"
+  DIR_FMT="\033[37m$CWD_DISPLAY\033[0m"
+fi
+
+if [[ -n "$ARTIFACTS_COUNT" && "$ARTIFACTS_COUNT" =~ ^[0-9]+$ && "$ARTIFACTS_COUNT" -gt 0 ]]; then
+  if [[ -n "$DIR_FMT" ]]; then
+    DIR_FMT="${DIR_FMT} \033[32m+${ARTIFACTS_COUNT}\033[0m"
+  else
+    DIR_FMT="\033[32m+${ARTIFACTS_COUNT}\033[0m"
+  fi
 fi
 
 # Format token count with compact k/M suffix using integer arithmetic

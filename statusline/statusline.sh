@@ -1,6 +1,11 @@
 #!/bin/bash
 set -euo pipefail
 
+# Settings
+# Token counts beside the context percentage: on or off.
+# Override per run with the STATUSLINE_SHOW_TOKENS environment variable.
+SHOW_TOKENS="${STATUSLINE_SHOW_TOKENS:-off}"
+
 # Read JSON payload from stdin
 DATA="$(cat)"
 
@@ -18,6 +23,8 @@ eval "$(echo "$DATA" | jq -r '
   @sh "STATE=\(.agent_state // "idle")
 CWD=\(.workspace?.current_dir // .cwd // "")
 USED_PCT=\(.context_window?.used_percentage // 0)
+IN_TOKENS=\(if (.context_window?.total_input_tokens? // null | type) == "number" then (.context_window.total_input_tokens | floor) else "" end)
+OUT_TOKENS=\(if (.context_window?.total_output_tokens? // null | type) == "number" then (.context_window.total_output_tokens | floor) else "" end)
 VCS_BRANCH=\(.vcs?.branch // "")
 VCS_CLIENT=\(.vcs?.client // "")
 VCS_DIRTY=\(.vcs?.dirty // false)
@@ -28,7 +35,7 @@ QUOTA_PCT=\(if $final_quota?.remaining_fraction != null then ($final_quota.remai
 QUOTA_AMT=\($final_quota?.remaining_amount // "")
 QUOTA_RESET=\($final_quota?.reset_in_seconds // "")
 COLS=\(.terminal_width // 80)"
-' 2>/dev/null || echo "STATE='idle' CWD='' USED_PCT=0 VCS_BRANCH='' VCS_CLIENT='' VCS_DIRTY=false MODEL_NAME='' MODEL_ID='' CYCLE_MODE='' QUOTA_PCT='' QUOTA_AMT='' QUOTA_RESET='' COLS=80")"
+' 2>/dev/null || echo "STATE='idle' CWD='' USED_PCT=0 IN_TOKENS='' OUT_TOKENS='' VCS_BRANCH='' VCS_CLIENT='' VCS_DIRTY=false MODEL_NAME='' MODEL_ID='' CYCLE_MODE='' QUOTA_PCT='' QUOTA_AMT='' QUOTA_RESET='' COLS=80")"
 
 USED_PCT_FMT="$(printf "%.2f" "$USED_PCT")"
 
@@ -122,18 +129,52 @@ elif [[ -n "$CWD_DISPLAY" ]]; then
   DIR_FMT="\033[36m$CWD_DISPLAY\033[0m"
 fi
 
+# Format token count with compact k/M suffix using integer arithmetic
+format_tokens() {
+  local n=$((10#$1))
+  local tenths whole frac unit
+  if (( n < 1000 )); then
+    printf '%d' "$n"
+    return
+  elif (( n < 999950 )); then
+    tenths=$(( (n + 50) / 100 ))
+    unit="k"
+  else
+    tenths=$(( (n + 50000) / 100000 ))
+    unit="M"
+  fi
+  whole=$(( tenths / 10 ))
+  frac=$(( tenths % 10 ))
+  if (( frac == 0 )); then
+    printf '%d%s' "$whole" "$unit"
+  else
+    printf '%d.%d%s' "$whole" "$frac" "$unit"
+  fi
+}
+
+CTX_TEXT="🪟 ${USED_PCT_FMT}%"
+case "$SHOW_TOKENS" in
+  [Oo][Ff][Ff]|0|[Ff][Aa][Ll][Ss][Ee]|[Nn][Oo]) ;;
+  *)
+    if [[ "$IN_TOKENS" =~ ^[0-9]+$ && "$OUT_TOKENS" =~ ^[0-9]+$ ]]; then
+      CTX_TEXT="${CTX_TEXT} in: $(format_tokens "$IN_TOKENS"), out: $(format_tokens "$OUT_TOKENS")"
+    fi
+    ;;
+esac
+CTX_FMT="\033[33m${CTX_TEXT}\033[0m"
+
 # Format and adapt display to current terminal width (COLS)
 if [[ "${COLS:-80}" -ge 100 ]]; then
   # Wide screen: All-in-one unified single line layout
   if [[ -n "$DIR_FMT" ]]; then
-    echo -e " $STATE_FMT$MODE_FMT \033[90m│\033[0m \033[35m$MODEL_NAME$QUOTA_FMT\033[0m \033[90m│\033[0m \033[33m🪟 ${USED_PCT_FMT}%\033[0m \033[90m│\033[0m $DIR_FMT"
+    echo -e " $STATE_FMT$MODE_FMT \033[90m│\033[0m \033[35m$MODEL_NAME$QUOTA_FMT\033[0m \033[90m│\033[0m $CTX_FMT \033[90m│\033[0m $DIR_FMT"
   else
-    echo -e " $STATE_FMT$MODE_FMT \033[90m│\033[0m \033[35m$MODEL_NAME$QUOTA_FMT\033[0m \033[90m│\033[0m \033[33m🪟 ${USED_PCT_FMT}%\033[0m"
+    echo -e " $STATE_FMT$MODE_FMT \033[90m│\033[0m \033[35m$MODEL_NAME$QUOTA_FMT\033[0m \033[90m│\033[0m $CTX_FMT"
   fi
 else
   # Narrow screen: Multi-line responsive layout
   echo -e "\033[90m╭─\033[0m $STATE_FMT$MODE_FMT \033[90m│\033[0m \033[35m$MODEL_NAME$QUOTA_FMT\033[0m"
-  echo -e "\033[90m╰─\033[0m \033[33m🪟 ${USED_PCT_FMT}%\033[0m"
+  echo -e "\033[90m╰─\033[0m $CTX_FMT"
   if [[ -n "$DIR_FMT" ]]; then
     echo -e " $DIR_FMT"
   fi

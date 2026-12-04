@@ -21,10 +21,6 @@ USED_PCT=\(.context_window?.used_percentage // 0)
 VCS_BRANCH=\(.vcs?.branch // "")
 VCS_CLIENT=\(.vcs?.client // "")
 VCS_DIRTY=\(.vcs?.dirty // false)
-TASKS_COUNT=\(.task_count // 0)
-SUBAGENTS_COUNT=\(.subagents // [] | map(select(.status == "running")) | length)
-SUBAGENTS_NAMES=\(.subagents // [] | map(select(.status == "running")) | map(.name) | join(", "))
-ARTIFACTS_COUNT=\(.artifact_count // 0)
 MODEL_NAME=\(.model?.display_name // "")
 MODEL_ID=\(.model?.id // "")
 CYCLE_MODE=\(.cycle_mode // "")
@@ -32,21 +28,24 @@ QUOTA_PCT=\(if $final_quota?.remaining_fraction != null then ($final_quota.remai
 QUOTA_AMT=\($final_quota?.remaining_amount // "")
 QUOTA_RESET=\($final_quota?.reset_in_seconds // "")
 COLS=\(.terminal_width // 80)"
-' 2>/dev/null || echo "STATE='idle' CWD='' USED_PCT=0 VCS_BRANCH='' VCS_CLIENT='' VCS_DIRTY=false TASKS_COUNT=0 SUBAGENTS_COUNT=0 SUBAGENTS_NAMES='' ARTIFACTS_COUNT=0 MODEL_NAME='' MODEL_ID='' CYCLE_MODE='' QUOTA_PCT='' QUOTA_AMT='' QUOTA_RESET='' COLS=80")"
+' 2>/dev/null || echo "STATE='idle' CWD='' USED_PCT=0 VCS_BRANCH='' VCS_CLIENT='' VCS_DIRTY=false MODEL_NAME='' MODEL_ID='' CYCLE_MODE='' QUOTA_PCT='' QUOTA_AMT='' QUOTA_RESET='' COLS=80")"
 
 USED_PCT_FMT="$(printf "%.2f" "$USED_PCT")"
 
 # Format agent state with ANSI colors
 case "$STATE" in
-  idle)           STATE_FMT="\033[1;32m● READY\033[0m" ;;
-  thinking)       STATE_FMT="\033[1;33m◆ THINKING\033[0m" ;;
-  working)        STATE_FMT="\033[1;36m⚙  WORKING\033[0m" ;;
-  tool_use)       STATE_FMT="\033[1;35m🛠  TOOL USE\033[0m" ;;
-  reviewing)      STATE_FMT="\033[1;35m👀  REVIEWING\033[0m" ;;
-  authenticating) STATE_FMT="\033[1;33m🔐  AUTHENTICATING\033[0m" ;;
-  initializing)   STATE_FMT="\033[1;34m⏳  INITIALIZING\033[0m" ;;
-  error)          STATE_FMT="\033[1;31m❌  ERROR\033[0m" ;;
-  *)              STATE_FMT="\033[1;37m⏳  ${STATE}\033[0m" ;;
+  idle)           STATE_FMT="\033[1;32m● Ready\033[0m" ;;
+  thinking)       STATE_FMT="\033[1;33m◆ Thinking\033[0m" ;;
+  working)        STATE_FMT="\033[1;36m⚙  Working\033[0m" ;;
+  tool_use)       STATE_FMT="\033[1;35m🛠  Tool Use\033[0m" ;;
+  reviewing)      STATE_FMT="\033[1;35m👀  Reviewing\033[0m" ;;
+  authenticating) STATE_FMT="\033[1;33m🔐  Authenticating\033[0m" ;;
+  initializing)   STATE_FMT="\033[1;34m⏳  Initializing\033[0m" ;;
+  error)          STATE_FMT="\033[1;31m❌  Error\033[0m" ;;
+  *)
+    STATE_LABEL="$(printf '%s' "$STATE" | tr '_' ' ' | awk '{for (i=1; i<=NF; i++) $i = toupper(substr($i,1,1)) tolower(substr($i,2)); print}')"
+    STATE_FMT="\033[1;37m⏳  ${STATE_LABEL}\033[0m"
+    ;;
 esac
 
 # Format Quota
@@ -70,14 +69,33 @@ fi
 
 # Format Cycle Mode
 MODE_FMT=""
-if [[ -n "$CYCLE_MODE" && "$CYCLE_MODE" != "default" ]]; then
-  # Uppercase the mode for display
-  MODE_UPPER="$(echo "$CYCLE_MODE" | tr '[:lower:]' '[:upper:]')"
-  MODE_FMT=" [\033[1;33m${MODE_UPPER}\033[0m]"
+if [[ -n "$CYCLE_MODE" ]]; then
+  MODE_LOWER="$(printf '%s' "$CYCLE_MODE" | tr '[:upper:]' '[:lower:]')"
+  case "$MODE_LOWER" in
+    default) ;;
+    accept-edits) MODE_FMT=" [\033[32mAccept-Edits\033[0m]" ;;
+    auto)         MODE_FMT=" [\033[33mAuto\033[0m]" ;;
+    plan)         MODE_FMT=" [\033[35mPlan\033[0m]" ;;
+    best-of-n|bestn|best-n|bestofn|best_of_n) MODE_FMT=" [\033[35mBest-of-N\033[0m]" ;;
+    *)
+      MODE_LABEL="$(printf '%s' "$MODE_LOWER" | awk -F'-' -v OFS='-' '{for (i=1; i<=NF; i++) if (length($i) > 0) $i = toupper(substr($i,1,1)) substr($i,2); print}')"
+      MODE_FMT=" [\033[33m${MODE_LABEL}\033[0m]"
+      ;;
+  esac
 fi
 
 # Format Workspace / Folder Directory & Branch details
-CWD_BASE="${CWD##*/}"
+CWD_DISPLAY="$CWD"
+HOME_DIR="${HOME:-}"
+HOME_DIR="${HOME_DIR%/}"
+if [[ -n "$HOME_DIR" ]]; then
+  if [[ "$CWD" == "$HOME_DIR" ]]; then
+    CWD_DISPLAY="~"
+  elif [[ "$CWD" == "$HOME_DIR"/* ]]; then
+    CWD_DISPLAY="~${CWD#"$HOME_DIR"}"
+  fi
+fi
+
 BRANCH_DISPLAY="${VCS_BRANCH:-$VCS_CLIENT}"
 
 # Filter out internal tracking patterns
@@ -85,35 +103,37 @@ if [[ ( -n "${USER:-}" && "$BRANCH_DISPLAY" == *"${USER}"* ) || "$BRANCH_DISPLAY
   BRANCH_DISPLAY=""
 fi
 
+# Fall back to git when the payload omits branch/client info
+if [[ -z "$BRANCH_DISPLAY" && -n "$CWD" && -d "$CWD" ]] && command -v git >/dev/null 2>&1; then
+  BRANCH_DISPLAY="$(git -C "$CWD" symbolic-ref --short -q HEAD 2>/dev/null || true)"
+  if [[ -z "$BRANCH_DISPLAY" ]]; then
+    BRANCH_DISPLAY="$(git -C "$CWD" rev-parse --short HEAD 2>/dev/null || true)"
+  fi
+fi
+
 if [[ "$VCS_DIRTY" == "true" && -n "$BRANCH_DISPLAY" ]]; then
   BRANCH_DISPLAY="${BRANCH_DISPLAY}*"
 fi
 
 DIR_FMT=""
-if [[ -n "$CWD_BASE" && -n "$BRANCH_DISPLAY" ]]; then
-  DIR_FMT="📁 \033[36m$CWD_BASE\033[0m \033[90m>\033[0m \033[34m$BRANCH_DISPLAY\033[0m"
-elif [[ -n "$CWD_BASE" ]]; then
-  DIR_FMT="📁 \033[36m$CWD_BASE\033[0m"
-fi
-
-# Format Subagents
-SUBAGENTS_FMT="Subagents: \033[36m$SUBAGENTS_COUNT\033[0m"
-if [[ "$SUBAGENTS_COUNT" -gt 0 && -n "$SUBAGENTS_NAMES" ]]; then
-  SUBAGENTS_FMT="Subagents: \033[36m$SUBAGENTS_COUNT ($SUBAGENTS_NAMES)\033[0m"
+if [[ -n "$CWD_DISPLAY" && -n "$BRANCH_DISPLAY" ]]; then
+  DIR_FMT="\033[36m$CWD_DISPLAY\033[0m \033[90m[\033[0m\033[34m⎇  $BRANCH_DISPLAY\033[0m\033[90m]\033[0m"
+elif [[ -n "$CWD_DISPLAY" ]]; then
+  DIR_FMT="\033[36m$CWD_DISPLAY\033[0m"
 fi
 
 # Format and adapt display to current terminal width (COLS)
 if [[ "${COLS:-80}" -ge 100 ]]; then
   # Wide screen: All-in-one unified single line layout
   if [[ -n "$DIR_FMT" ]]; then
-    echo -e " $STATE_FMT$MODE_FMT \033[90m│\033[0m \033[35m$MODEL_NAME$QUOTA_FMT\033[0m \033[90m│\033[0m \033[33m🪟 ${USED_PCT_FMT}%\033[0m \033[90m│\033[0m Tasks: \033[36m$TASKS_COUNT\033[0m \033[90m│\033[0m ${SUBAGENTS_FMT} \033[90m│\033[0m Artifacts: \033[35m$ARTIFACTS_COUNT\033[0m \033[90m│\033[0m $DIR_FMT"
+    echo -e " $STATE_FMT$MODE_FMT \033[90m│\033[0m \033[35m$MODEL_NAME$QUOTA_FMT\033[0m \033[90m│\033[0m \033[33m🪟 ${USED_PCT_FMT}%\033[0m \033[90m│\033[0m $DIR_FMT"
   else
-    echo -e " $STATE_FMT$MODE_FMT \033[90m│\033[0m \033[35m$MODEL_NAME$QUOTA_FMT\033[0m \033[90m│\033[0m \033[33m🪟 ${USED_PCT_FMT}%\033[0m \033[90m│\033[0m Tasks: \033[36m$TASKS_COUNT\033[0m \033[90m│\033[0m ${SUBAGENTS_FMT} \033[90m│\033[0m Artifacts: \033[35m$ARTIFACTS_COUNT\033[0m"
+    echo -e " $STATE_FMT$MODE_FMT \033[90m│\033[0m \033[35m$MODEL_NAME$QUOTA_FMT\033[0m \033[90m│\033[0m \033[33m🪟 ${USED_PCT_FMT}%\033[0m"
   fi
 else
   # Narrow screen: Multi-line responsive layout
   echo -e "\033[90m╭─\033[0m $STATE_FMT$MODE_FMT \033[90m│\033[0m \033[35m$MODEL_NAME$QUOTA_FMT\033[0m"
-  echo -e "\033[90m╰─\033[0m \033[33m🪟 ${USED_PCT_FMT}%\033[0m \033[90m│\033[0m Tasks: \033[36m$TASKS_COUNT\033[0m \033[90m│\033[0m ${SUBAGENTS_FMT} \033[90m│\033[0m Artifacts: \033[35m$ARTIFACTS_COUNT\033[0m"
+  echo -e "\033[90m╰─\033[0m \033[33m🪟 ${USED_PCT_FMT}%\033[0m"
   if [[ -n "$DIR_FMT" ]]; then
     echo -e " $DIR_FMT"
   fi

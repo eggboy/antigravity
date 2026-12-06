@@ -11,14 +11,29 @@ DATA="$(cat)"
 
 # Extract fields using jq with optional chaining and @sh escaping for safety
 eval "$(echo "$DATA" | jq -r '
-  .model?.id as $model_id |
-  (if $model_id != null and $model_id != "" then
-    ($model_id | split("-")) as $model_parts |
-    (.quota // {} | to_entries | map(.key as $key | ($key | split("-")) as $key_parts | select(($key_parts - $model_parts) | length == 0)) | .[0]?.value)
-   else null end) as $matched_quota |
-  (if $matched_quota != null then $matched_quota
-   elif .quota?["gemini-pro"] != null then .quota["gemini-pro"]
-   else (.quota // {} | to_entries | map(select(.key | startswith("gemini-"))) | .[0]?.value)
+  (if (.model?.id? // null | type) == "string" then .model.id else "" end) as $model_id |
+  (if (.model?.display_name? // null | type) == "string" and (.model.display_name | length) > 0 then .model.display_name else $model_id end) as $model_name |
+  ($model_name | ascii_downcase) as $model_lower |
+  (if (.quota? // null | type) == "object" then .quota else {} end) as $quota |
+  # Mirrors the groups in agy -p "/usage" --output-format json; needs an edit when model names change.
+  [
+    ["claude", "3p-wtu-daily"],
+    ["gemini 4 neon", "gemini-google-teamfood-wtu-v2"],
+    ["gemini 4 hydrogen", "gemini-2.5-flash"],
+    ["gemini 3.5 flash lite", "gemini-2.5-flash-lite"],
+    ["gemini flash next", "gemini-flash-next"],
+    ["gemini pro next", "gemini-next-v2"],
+    ["gemini pro orchestrator", "gemini-next-v2"]
+  ] as $quota_table |
+  ([$quota_table[] | . as $entry | select($model_lower | startswith($entry[0])) | $entry[1]] | .[0]) as $table_bucket |
+  (if $model_id != "" and ($quota | has($model_id)) and $quota[$model_id] != null then
+    $quota[$model_id]
+   elif $table_bucket != null then
+    (if ($quota | has($table_bucket)) and $quota[$table_bucket] != null then $quota[$table_bucket] else null end)
+   elif $model_name != "" and ($quota | length) == 1 then
+    ($quota | to_entries[0].value)
+   else
+    null
    end) as $final_quota |
   @sh "STATE=\(.agent_state // "idle")
 CWD=\(.workspace?.current_dir // .cwd // "")
@@ -31,7 +46,7 @@ VCS_DIRTY=\(.vcs?.dirty // false)
 MODEL_NAME=\(.model?.display_name // "")
 MODEL_ID=\(.model?.id // "")
 CYCLE_MODE=\(.cycle_mode // "")
-QUOTA_PCT=\(if $final_quota?.remaining_fraction != null then ($final_quota.remaining_fraction * 100 | floor) else "" end)
+QUOTA_PCT=\(if ($final_quota?.remaining_fraction? // null | type) == "number" then ($final_quota.remaining_fraction * 100 | round) else "" end)
 QUOTA_AMT=\($final_quota?.remaining_amount // "")
 QUOTA_RESET=\($final_quota?.reset_in_seconds // "")
 ARTIFACTS_COUNT=\(if (.artifact_count? // null | type) == "number" then (.artifact_count | floor) else "" end)

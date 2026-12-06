@@ -40,7 +40,7 @@ Each skill is a directory with a `SKILL.md`. The agent sees the name and descrip
 ### Requirements
 
 - `improve-agy`: Python 3.12 or newer (`uv` optional), the `agy` CLI for the labelling step (an in-agent `run_workflow` fallback exists), and your `BypassSandbox` approval, since the transcripts live outside the sandbox. The scripts treat brain directories as read-only.
-- `rubber-duck-review`: the `swarm` tool (falls back to `invoke_subagent` with the `rubber-duck` agent type) and the persona file `~/.gemini/config/agents/rubber-duck.md`, which this repo does not ship.
+- `rubber-duck-review`: the `swarm` tool (reviews are skipped without `swarm`) and the persona file `~/.gemini/config/agents/rubber-duck.md` (set `subagent: false` to block direct same-family calls), which this repo does not ship.
 
 ### Install
 

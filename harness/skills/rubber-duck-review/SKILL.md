@@ -10,8 +10,7 @@ description: >-
   same problem. DO NOT use for small, well-understood edits.
 compatibility: >-
   Requires Antigravity or Jetski with the swarm tool and the persona file
-  ~/.gemini/config/agents/rubber-duck.md. Without swarm, it reviews
-  Claude-written targets only.
+  ~/.gemini/config/agents/rubber-duck.md.
 ---
 
 # Rubber-duck review (cross-model, zero-context critic)
@@ -187,21 +186,6 @@ beyond the working directory.
 - A worker can switch its own model with `swarm{action:"model"}`, and a
   `[quota]` message invites it to. The brief forbids it and nothing enforces
   it; the status check in §4 catches it.
-
-## Fallback without the swarm tool
-
-If `swarm` is not in your tool list and the review target was written by
-Claude, use
-
-```
-invoke_subagent{TypeName:"rubber-duck", Model:"pro",
-                Prompt:"Review: <exact file paths, or 'the changes in <repo
-                path>: run git status and git diff HEAD, and read any untracked
-                files git status lists'>.
-                [User request, verbatim: <scratch>/user-request.md]"}
-```
-
-Nothing else goes in `Prompt`. `pro` is a Gemini model, so this path covers
-Claude-written targets only. For a Gemini-written target there is no
-cross-family critic without `swarm`: tell the user and skip the review. Each
-call is a fresh context, so the single-use rule is automatic.
+- Requires the `swarm` tool; there is no `invoke_subagent` fallback (set
+  `subagent: false` in `rubber-duck.md` to block direct same-family calls). If
+  `swarm` is not in your tool list, tell the user and skip the review.

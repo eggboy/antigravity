@@ -13,7 +13,7 @@ DATA="$(cat)"
 eval "$(echo "$DATA" | jq -r '
   (if (.model?.id? // null | type) == "string" then .model.id else "" end) as $model_id |
   (if (.model?.display_name? // null | type) == "string" and (.model.display_name | length) > 0 then .model.display_name else $model_id end) as $model_name |
-  ($model_name | ascii_downcase) as $model_lower |
+  ($model_name | ascii_downcase | gsub("[-_]"; " ")) as $model_lower |
   (if (.quota? // null | type) == "object" then .quota else {} end) as $quota |
   # Mirrors the groups in agy -p "/usage" --output-format json; needs an edit when model names change.
   [
@@ -23,13 +23,44 @@ eval "$(echo "$DATA" | jq -r '
     ["gemini 3.5 flash lite", "gemini-2.5-flash-lite"],
     ["gemini flash next", "gemini-flash-next"],
     ["gemini pro next", "gemini-next-v2"],
-    ["gemini pro orchestrator", "gemini-next-v2"]
+    ["gemini pro orchestrator", "gemini-next-v2"],
+    ["claude", "3p-5h"],
+    ["claude", "3p-weekly"],
+    ["gpt", "3p-5h"],
+    ["gpt", "3p-weekly"],
+    ["orchestrator (claude", "3p-5h"],
+    ["orchestrator (claude", "3p-weekly"],
+    ["orchestrator (opus", "3p-5h"],
+    ["orchestrator (opus", "3p-weekly"],
+    ["orchestrator (sonnet", "3p-5h"],
+    ["orchestrator (sonnet", "3p-weekly"],
+    ["gemini 4 neon", "gemini-5h"],
+    ["gemini 4 neon", "gemini-weekly"],
+    ["gemini 4 carbon", "gemini-5h"],
+    ["gemini 4 carbon", "gemini-weekly"],
+    ["gemini 4 hydrogen", "gemini-5h"],
+    ["gemini 4 hydrogen", "gemini-weekly"],
+    ["gemini 4 argon", "gemini-5h"],
+    ["gemini 4 argon", "gemini-weekly"],
+    ["gemini 3.8 flash", "gemini-5h"],
+    ["gemini 3.8 flash", "gemini-weekly"],
+    ["gemini 3.7 flash", "gemini-5h"],
+    ["gemini 3.7 flash", "gemini-weekly"],
+    ["gemini 3.6 flash", "gemini-5h"],
+    ["gemini 3.6 flash", "gemini-weekly"],
+    ["gemini 3.1 pro", "gemini-5h"],
+    ["gemini 3.1 pro", "gemini-weekly"],
+    ["gemini pro orchestrator", "gemini-5h"],
+    ["gemini pro orchestrator", "gemini-weekly"],
+    ["orchestrator", "gemini-5h"],
+    ["orchestrator", "gemini-weekly"]
   ] as $quota_table |
-  ([$quota_table[] | . as $entry | select($model_lower | startswith($entry[0])) | $entry[1]] | .[0]) as $table_bucket |
+  ([$quota_table[] | . as $entry | select($model_lower | startswith($entry[0])) | $entry[1]]) as $table_buckets |
+  ([$table_buckets[] | . as $bucket | select(($quota | has($bucket)) and $quota[$bucket] != null and ($quota[$bucket]?.disabled? != true)) | $quota[$bucket]] | .[0]) as $table_quota |
   (if $model_id != "" and ($quota | has($model_id)) and $quota[$model_id] != null then
     $quota[$model_id]
-   elif $table_bucket != null then
-    (if ($quota | has($table_bucket)) and $quota[$table_bucket] != null then $quota[$table_bucket] else null end)
+   elif ($table_buckets | length) > 0 then
+    $table_quota
    elif $model_name != "" and ($quota | length) == 1 then
     ($quota | to_entries[0].value)
    else

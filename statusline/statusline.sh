@@ -18,8 +18,11 @@ eval "$(echo "$DATA" | jq -r '
   # Mirrors the groups in agy -p "/usage" --output-format json; needs an edit when model names change.
   [
     ["claude", "3p-wtu-daily"],
+    ["gpt", "3p-wtu-daily"],
     ["gemini 4 neon", "gemini-google-teamfood-wtu-v2"],
-    ["gemini 4 hydrogen", "gemini-2.5-flash"],
+    ["gemini neon next", "gemini-google-teamfood-wtu-v2"],
+    ["gemini helium", "gemini-google-teamfood-wtu-v2"],
+    ["gemini 4 hydrogen", "gemini-google-teamfood-wtu-v2"],
     ["gemini 3.5 flash lite", "gemini-2.5-flash-lite"],
     ["gemini flash next", "gemini-flash-next"],
     ["gemini pro next", "gemini-next-v2"],
@@ -36,6 +39,10 @@ eval "$(echo "$DATA" | jq -r '
     ["orchestrator (sonnet", "3p-weekly"],
     ["gemini 4 neon", "gemini-5h"],
     ["gemini 4 neon", "gemini-weekly"],
+    ["gemini neon next", "gemini-5h"],
+    ["gemini neon next", "gemini-weekly"],
+    ["gemini helium", "gemini-5h"],
+    ["gemini helium", "gemini-weekly"],
     ["gemini 4 carbon", "gemini-5h"],
     ["gemini 4 carbon", "gemini-weekly"],
     ["gemini 4 hydrogen", "gemini-5h"],
@@ -89,13 +96,13 @@ USED_PCT_FMT="$(printf "%.2f" "$USED_PCT")"
 # Format agent state with ANSI colors
 case "$STATE" in
   idle)           STATE_FMT="\033[1;32m● Ready\033[0m" ;;
-  thinking)       STATE_FMT="\033[1;33m◆ Thinking\033[0m" ;;
-  working)        STATE_FMT="\033[1;36m⚙  Working\033[0m" ;;
+  thinking)       STATE_FMT="\033[1;33m🤔 Thinking\033[0m" ;;
+  working)        STATE_FMT="\033[1;36m🔄 Working\033[0m" ;;
   tool_use)       STATE_FMT="\033[1;35m🛠  Tool Use\033[0m" ;;
-  reviewing)      STATE_FMT="\033[1;35m👀  Reviewing\033[0m" ;;
-  authenticating) STATE_FMT="\033[1;33m🔐  Authenticating\033[0m" ;;
-  initializing)   STATE_FMT="\033[1;34m⏳  Initializing\033[0m" ;;
-  error)          STATE_FMT="\033[1;31m❌  Error\033[0m" ;;
+  reviewing)      STATE_FMT="\033[1;35m👀 Reviewing\033[0m" ;;
+  authenticating) STATE_FMT="\033[1;33m🔐 Authenticating\033[0m" ;;
+  initializing)   STATE_FMT="\033[1;34m⏳ Initializing\033[0m" ;;
+  error)          STATE_FMT="\033[1;31m❌ Error\033[0m" ;;
   *)
     STATE_LABEL="$(printf '%s' "$STATE" | tr '_' ' ' | awk '{for (i=1; i<=NF; i++) $i = toupper(substr($i,1,1)) tolower(substr($i,2)); print}')"
     STATE_FMT="\033[1;37m⏳  ${STATE_LABEL}\033[0m"
@@ -114,10 +121,10 @@ fi
 
 if [[ -n "$QUOTA_RESET" && "$QUOTA_RESET" =~ ^[0-9]+$ && "$QUOTA_RESET" -gt 0 ]]; then
   if [[ "$QUOTA_RESET" -lt 120 ]]; then
-    QUOTA_FMT="${QUOTA_FMT} [reset ${QUOTA_RESET}s]"
+    QUOTA_FMT="${QUOTA_FMT} [Reset ${QUOTA_RESET}s]"
   else
     QUOTA_RESET_MIN=$((QUOTA_RESET / 60))
-    QUOTA_FMT="${QUOTA_FMT} [reset ${QUOTA_RESET_MIN}m]"
+    QUOTA_FMT="${QUOTA_FMT} [Reset ${QUOTA_RESET_MIN}m]"
   fi
 fi
 
@@ -171,7 +178,7 @@ fi
 
 DIR_FMT=""
 if [[ -n "$CWD_DISPLAY" && -n "$BRANCH_DISPLAY" ]]; then
-  DIR_FMT="\033[37m$CWD_DISPLAY\033[0m \033[37m[⎇  $BRANCH_DISPLAY]\033[0m"
+  DIR_FMT="\033[37m$CWD_DISPLAY\033[0m \033[37m[⎇ $BRANCH_DISPLAY]\033[0m"
 elif [[ -n "$CWD_DISPLAY" ]]; then
   DIR_FMT="\033[37m$CWD_DISPLAY\033[0m"
 fi
@@ -207,7 +214,7 @@ format_tokens() {
   fi
 }
 
-CTX_TEXT="🪟 ${USED_PCT_FMT}%"
+CTX_TEXT="📜 ${USED_PCT_FMT}%"
 case "$SHOW_TOKENS" in
   [Oo][Ff][Ff]|0|[Ff][Aa][Ll][Ss][Ee]|[Nn][Oo]) ;;
   *)

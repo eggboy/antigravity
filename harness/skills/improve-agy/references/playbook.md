@@ -8,6 +8,7 @@ metric that should move. The item format itself is defined in SKILL.md ("Output 
 
 - [Where fixes live](#where-fixes-live)
 - [Pattern → fix table](#pattern--fix-table)
+- [Cost levers (section 6)](#cost-levers-section-6)
 - [Rule snippet template](#rule-snippet-template)
 - [When the fix is a skill](#when-the-fix-is-a-skill)
 - [Escalation when an action did not work](#escalation-when-an-action-did-not-work)
@@ -31,14 +32,15 @@ metric that should move. The item format itself is defined in SKILL.md ("Output 
 |---|---|---|
 | Same correction theme in ≥ 3 sessions (e.g. "too verbose", "don't commit", "use uv tool run") | Preference never persisted | Global rule (template below) or `/learn` immediately after the next occurrence |
 | Corrections about project conventions in one workspace | Missing project instructions | Workspace `AGENTS.md` section with the exact command/convention; suggest `/agent-instructions` to regenerate |
+| Dominant workspace (≥ 30% of sessions) with `Rules file` = `no` (section 7) and ≥ 2 sessions with workspace-specific friction (failed build/test commands, path misses) | No project instructions file yet | Create `<repo>/AGENTS.md` with the build and test commands taken only from commands that exited 0 in the window (run through the ROI gate as always-loaded text) |
 | Correction after agent edited the wrong file / branch | Underspecified request | Habit: `/plan` for multi-file work; rule "confirm target files before editing when the request names none" |
-| High rapid re-prompt rate | Requests too short, agent asks nothing | Habit: `/grill-me` for design decisions; rule to use `ask_question` when acceptance criteria are missing |
+| High rapid repeat rate (> 15%) or clustered follow-ups after cancel/error | Requests too short, agent asks nothing, or runs get interrupted | Habit: `/grill-me` for design decisions; rule to use `ask_question` when acceptance criteria are missing; inspect cancelled sessions with `session <id>` |
 | Same multi-step procedure re-explained across sessions (visible in first requests) | No skill | `/skill-creator <name>` with the procedure; list the steps you saw in the transcripts |
 | Same command failing ≥ 2× per session (`go test`, `make test`, `pytest`) | Environment or flag knowledge not written down | Workspace rule with the working invocation; optional `PreToolUse` hook that rewrites the bad form |
 | Edit→fail cycles ≥ 3 in a row (section 3 "stuck sessions") | Guess-and-check editing without reading the failure | Rule: quote the failing assertion or compiler line before the next edit; after two red runs stop and report; workspace rule naming the one test command to use |
-| Late context growth ≥ 3× or peak context > 300k tokens (section 6) | Tool outputs accumulating in context | Habits: `head`/`tail`/`grep` on every long output, write results to scratch files, delegate bulk reading to a research subagent, `/compact` at milestones |
-| Same file read ≥ 3× or edited ≥ 4× in one session (section 6 churn) | Lost track of file contents, or editing without a plan | Habit: read once with line ranges and keep notes; rule: plan multi-edit changes before the first edit |
-| Pasted-log user turns | Logs pasted into chat | Habit: save to a file and pass the path; rule to summarize with `grep`/`tail` first |
+| Late context growth ≥ 3× or peak context > 300k tokens (section 6) | Tool outputs accumulating in context | Habits: `head`/`tail`/`grep` on every long output, write results to scratch files, delegate bulk reading to a research subagent, `/compact` at milestones (see also lever L3 below) |
+| Same file read ≥ 3× or edited ≥ 4× in one session (section 6 churn) | Lost track of file contents, or editing without a plan | Habit: read once with line ranges and keep notes; rule: plan multi-edit changes before the first edit (see also lever L7 below) |
+| Pasted-log user turns | Logs pasted into chat | Habit: save to a file and pass the path; rule to summarize with `grep`/`tail` first (see also lever L6 below) |
 | Sandbox blocks on the same path/binary in ≥ 3 sessions | Tool needs network or files outside the workspace | Rule describing the one-step `BypassSandbox` pattern for that command, or move data into the workspace; never recommend evading the sandbox |
 | `Operation not permitted` on a binary (Santa) | Blocked binary | Rule with the allowed alternative (`uv tool run`, `brew reinstall`), consistent with the user's Santa rules |
 | Tool errors `file does not exist` / `path is a directory` | Guessing paths | Habit: list the directory before reading; rule "resolve paths with `ls`/`find` before `read_file` outside the workspace" |
@@ -53,6 +55,22 @@ metric that should move. The item format itself is defined in SKILL.md ("Output 
 | Heavy `search_web` for the same docs | Missing reference | Add an MCP docs server (`context7`, `google-developer-knowledge`) or a `references/` file in a skill |
 | Many `write_file` overwrites of the same file | Regenerating instead of editing | Habit: `edit_file` with a tight target; rule for large files |
 | Late-night sessions with high friction | Fatigue | Report it neutrally; suggest scheduling autonomous `/goal` runs instead |
+
+## Cost levers (section 6)
+
+Digest section 6 evaluates L1–L7; exact triggers, guardrails, attributed turns, and precision labels live in
+[signals.md](signals.md#context-and-cost-pressure-section-6), and selection caps and ranking live in `SKILL.md` step 8.
+Map each surviving lever to its fix and verification target below:
+
+| # | Lever | Recommended fix | Verify |
+|---|---|---|---|
+| L1 | Idle re-entry | Habit: start a new conversation for an unrelated task; return to a large conversation only to continue that task | `idle_reentry_uncached_pct` → below half its current value |
+| L2 | Multi-day sessions | Habit: keep one conversation per task instead of one per day; start a fresh conversation when picking up new work after a long break | `multi_day_sessions` → 0; `top2_context_share_pct` down |
+| L3 | Late context growth | Habit: compact the conversation (`/compact`) before switching subtasks inside a long session, and pipe bulky command output through `head`/`tail`/`grep` | `late_growth_sessions` down |
+| L4 | Routine top effort | Setting / habit: lower the effort tier for routine tasks (`operate`, `chat`, `learn`, `configure`); keep the highest tier for `build` and hard debugging | `routine_top_effort_share_pct` → < 15% |
+| L5 | Subagent model share | Rule (through ROI gate) or habit: assign a lighter model for read-only research and simple lookups (`invoke_subagent` `Model="flash"` or `"flash_lite"`, `swarm(action="add", model=...)`, `swarm(action="model", ...)`) | `subagent_context_share_pct` or subagent model mix |
+| L6 | Pasted logs | Habit: write large logs or stack traces to a file and pass its path instead of pasting them into chat | `large_user_messages_pct` down |
+| L7 | Cross-session file churn | Habit / rule (through ROI gate): search with `grep -n` first and read matching line ranges instead of re-reading whole files; batch edits per file | Churned files in ≥ 2 sessions down |
 
 ## Rule snippet template
 

@@ -63,4 +63,6 @@ Add `"stack_with_default": true` to show the built-in status line and this one t
 
 - **The line shows `● READY`, no model name, and does not change.** `jq` is missing or could not parse the payload, so the script printed its defaults. Run the test command from step 2.
 - **Nothing changes after `/statusline <command>`.** Run `/statusline on`, then confirm the path is absolute and the script is executable.
+- **A model shows no quota or tokens.** Set `DEBUG="on"` near the top of the script, or export `STATUSLINE_DEBUG=on` before you start `agy`. The script then saves each payload to `/tmp/agy-statusline/latest.json` and `/tmp/agy-statusline/<model>.json`. To use another directory, set `STATUSLINE_DEBUG_DIR`. Compare `model.display_name` with the quota table in the script.
+- **Token counts are missing.** They are off by default. Set `SHOW_TOKENS="on"`, or export `STATUSLINE_SHOW_TOKENS=on`.
 - **The branch is missing.** The script hides branch names that contain your `$USER` name or the word `host`.

@@ -15,31 +15,49 @@ Args (JSON object passed as ``Args``):
 
 # ruff: noqa: F821, F704
 
+from __future__ import annotations
+
 import json
 import os
+from collections.abc import Mapping
+from typing import Any
 
-from advanced import parallel, with_timeout
+import advanced
 
-packets_dir = args["packets_dir"]
-cards_dir = args["cards_dir"]
-model = args.get("model", "flash")
-max_concurrency = int(args.get("max_concurrency", 4))
-timeout_seconds = int(args.get("timeout_seconds", 300))
+packets_dir: str = args["packets_dir"]
+cards_dir: str = args["cards_dir"]
+model: str = args.get("model", "flash")
+max_concurrency: int = int(args.get("max_concurrency", 4))
+timeout_seconds: int = int(args.get("timeout_seconds", 300))
 
 
-async def read_text(path):
-    """Plain file read first; read_file tool (pre-authorized under brain/) as the fallback, with its header stripped."""
+async def read_text(path: str) -> str:
+    """Read UTF-8 text from ``path``, falling back to ``read_file`` on OS errors.
+
+    Args:
+        path: Absolute or relative filesystem path to read.
+
+    Returns:
+        The raw file text with ``read_file`` headers stripped when the fallback is used.
+    """
     try:
-        with open(path, encoding="utf-8") as fh:
-            return fh.read()
+        with open(path, encoding="utf-8") as handle:
+            return handle.read()
     except OSError as exc:
         log(f"open() fallback to read_file for {os.path.basename(path)}: {exc}")
         return strip_read_header(await call_tool("read_file", Path=path))
 
 
-def strip_read_header(text):
-    """read_file output carries a header, numbered lines and a no-newline marker; recover the raw content."""
-    body = []
+def strip_read_header(text: str) -> str:
+    """Strip ``read_file`` header lines, line-number prefixes, and trailer markers.
+
+    Args:
+        text: Raw tool output returned by ``read_file``.
+
+    Returns:
+        The reconstructed file contents without wrapper metadata.
+    """
+    body: list[str] = []
     for line in text.splitlines():
         if (
             line.startswith(("Showing lines", "Created At:", "Completed At:"))
@@ -53,20 +71,34 @@ def strip_read_header(text):
     return "\n".join(body)
 
 
-async def write_text(path, content):
+async def write_text(path: str, content: str) -> None:
+    """Write UTF-8 ``content`` to ``path``, falling back to ``write_file`` on OS errors.
+
+    Args:
+        path: Destination file path.
+        content: Text content to write.
+    """
     try:
-        with open(path, "w", encoding="utf-8") as fh:
-            fh.write(content)
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(content)
     except OSError as exc:
         log(f"open() fallback to write_file for {os.path.basename(path)}: {exc}")
         await call_tool("write_file", Path=path, Content=content, Overwrite=True)
 
 
-def card_file_is_current(path, source):
-    """A staged card counts as done only when it came from the same transcript state."""
+def card_file_is_current(path: str, source: Mapping[str, Any] | None) -> bool:
+    """Return whether a staged card file matches the given transcript source stamp.
+
+    Args:
+        path: Path to a staged ``<conv_id>.json`` card file.
+        source: Expected transcript identity mapping (``mtime_ns`` and ``size``).
+
+    Returns:
+        True when ``path`` exists, parses as JSON, and records an equal ``source``.
+    """
     try:
-        with open(path, encoding="utf-8") as fh:
-            return json.load(fh).get("source") == source
+        with open(path, encoding="utf-8") as handle:
+            return json.load(handle).get("source") == source
     except (OSError, ValueError, AttributeError):
         return False
 
@@ -77,19 +109,27 @@ schema = json.loads(await read_text(os.path.join(packets_dir, "card.schema.json"
 index = json.loads(await read_text(os.path.join(packets_dir, "index.json")))
 os.makedirs(cards_dir, exist_ok=True)
 todo = [
-    p
-    for p in index["packets"]
-    if not card_file_is_current(os.path.join(cards_dir, p["conv_id"] + ".json"), p.get("source"))
+    packet
+    for packet in index["packets"]
+    if not card_file_is_current(os.path.join(cards_dir, packet["conv_id"] + ".json"), packet.get("source"))
 ]
 log(f"{len(todo)} packet(s) to label on tier {model}, {max_concurrency} at a time, {timeout_seconds}s each")
 
 phase("Label sessions")
 
 
-async def label(packet):
+async def label(packet: Mapping[str, Any]) -> str:
+    """Label one evidence packet with an agent call and stage the resulting card JSON.
+
+    Args:
+        packet: Entry from ``index.json`` describing the packet file and source stamp.
+
+    Returns:
+        The conversation ID whose card was written.
+    """
     conv_id = packet["conv_id"]
     text = await read_text(os.path.join(packets_dir, packet["file"]))
-    card = await with_timeout(
+    card = await advanced.with_timeout(
         agent(
             f"Review card for session {conv_id}\n\n{prompt}\n\nThe conv_id for this card is {conv_id}.\n\n"
             f"PACKET:\n{text}",
@@ -106,9 +146,13 @@ async def label(packet):
     return conv_id
 
 
-results = await parallel(todo, label, max_concurrency=max_concurrency, return_exceptions=True)
-done = [r for r in results if isinstance(r, str)]
-failed = [(p["conv_id"][:8], repr(r)[:160]) for p, r in zip(todo, results, strict=True) if not isinstance(r, str)]
+results = await advanced.parallel(todo, label, max_concurrency=max_concurrency, return_exceptions=True)
+done = [result for result in results if isinstance(result, str)]
+failed = [
+    (packet["conv_id"][:8], repr(result)[:160])
+    for packet, result in zip(todo, results, strict=True)
+    if not isinstance(result, str)
+]
 for conv_id, err in failed:
     log(f"failed {conv_id}: {err}")
 log(f"labelled {len(done)}, failed {len(failed)}; next: review_cards.py ingest {cards_dir}")

@@ -9,6 +9,7 @@ How to read the packet
 - "Pressure" lists compactions, API errors, sandbox blocks and the longest run of tool calls without a user turn.
 
 Fill the card
+- conv_id: the exact session conversation id given in the prompt header.
 - task.kind: build (new code/config), fix (bug), investigate (debugging, research, questions about code), operate
   (deploy, infra, cluster, CLI operations), author (docs, slides, workshops, posts), configure (tooling, rules,
   skills, environment), learn (explanations), chat (anything without a work product).
@@ -40,6 +41,8 @@ Rules
 - The packet is the only input. Do not call tools, read files, or browse; paths in the packet are evidence, not
   things to open.
 - Quote step numbers for every blocker and instruction.
+- User turns may be in any language (English, Korean, Chinese, Japanese, or others); count corrections,
+  re-explanations, and standing instructions regardless of language.
 - Fewer blockers with evidence beat many guesses. Zero blockers is a valid card.
 - Use thin_request only when the agent had a reasonable chance to ask before acting.
 - Use missed_standing_instruction only when the packet itself shows the restatement.

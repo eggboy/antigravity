@@ -34,7 +34,7 @@ Each skill is a directory with a `SKILL.md`. The agent sees the name and descrip
 
 | Skill | Trigger | What it does | Why you want it |
 | :--- | :--- | :--- | :--- |
-| [`improve-agy`](skills/improve-agy/SKILL.md) | `/improve-agy`, or asking what to improve about working with the agent | Mines the transcripts under `~/.gemini/*/brain` for friction: your corrections, failed commands, sandbox denials, retries, context compactions, quota errors. `analyze_sessions.py` counts, `review_cards.py` labels sessions with a flash model, and the skill returns 3 to 7 action items, each with evidence, a paste-ready fix, a metric to verify, and an effort size. A ledger in `~/.gemini/improve-agy/` lets the next run report whether each metric moved. | You stop typing the same correction in session after session. Each friction pattern becomes a rule, hook, or skill with a number attached, so you know whether the fix worked. |
+| [`improve-agy`](skills/improve-agy/SKILL.md) | `/improve-agy`, or asking what to improve about working with the agent | Mines the transcripts under `~/.gemini/*/brain` for friction (corrections, failed commands, sandbox denials, retries, context compactions, quota errors) and ranks token-cost levers (idle re-entry, multi-day context, compaction, effort tier, subagent models, pasted logs, file churn) with guardrails. `analyze_sessions.py` counts, `review_cards.py` labels sessions with a flash model, and the skill returns 3 to 7 action items, each with evidence, a paste-ready fix, a metric to verify, and an effort size. A ledger in `~/.gemini/improve-agy/` lets the next run report whether each metric moved. | You stop typing the same correction in session after session and catch avoidable uncached token burn. Each pattern becomes a rule, hook, habit, or skill with a number attached, so you know whether the fix worked. |
 | [`rubber-duck-review`](skills/rubber-duck-review/SKILL.md) | "rubber duck", "second opinion", "critique this", `/rubber-duck-review`; after planning, mid-way through a multi-file change, after writing tests, after two failed attempts | Spawns a single-use critic from a different model family than the model that wrote the work under review (Claude Opus for Gemini-written work such as `swe` output, Gemini 4 Neon for Claude-written work) with an empty context window. The critic reads the files on disk and your verbatim request, posts one critique split into Blocking, Non-blocking and Suggestions, and is killed. | A reviewer that shares none of the session's assumptions finds the ones the author missed. A different model family brings a different set of blind spots, and an empty context means it checks the change against what it finds on disk. |
 
 ### Requirements
@@ -52,14 +52,15 @@ A plugin bundles skills, agents, rules, hooks and MCP servers behind one `plugin
 
 ### Install
 
-From the `harness` directory of this checkout:
+From the `harness` directory of this checkout, sync the plugin copy from `skills/improve-agy` before installing:
 
 ```bash
+./plugins/improve-agy/sync.sh
 agy plugin install plugins/improve-agy
 agy plugin list
 ```
 
-`install` copies the plugin to `~/.gemini/config/plugins/improve-agy`, where it loads in all workspaces, and `list` shows `improve-agy` as enabled. The agent picks the skill up on its next turn; type `/improve-agy` to run it. Re-run `install` after a `git pull` to replace the copy. The `jetski` CLI takes the same `plugin` subcommands.
+`install` copies the plugin to `~/.gemini/config/plugins/improve-agy`, where it loads in all workspaces, and `list` shows `improve-agy` as enabled. The agent picks the skill up on its next turn; type `/improve-agy` to run it. Re-run `install` after a `git pull` (and `plugins/improve-agy/sync.sh` after editing `skills/improve-agy`) to replace the copy. The `jetski` CLI takes the same `plugin` subcommands.
 
 To make the install follow this checkout, symlink it:
 

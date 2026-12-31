@@ -5,9 +5,27 @@ set -euo pipefail
 # Token counts beside the context percentage: on or off.
 # Override per run with the STATUSLINE_SHOW_TOKENS environment variable.
 SHOW_TOKENS="${STATUSLINE_SHOW_TOKENS:-off}"
+# Payload capture for troubleshooting: on or off.
+# Override per run with the STATUSLINE_DEBUG environment variable.
+# Each payload is written to latest.json and <model>.json in DEBUG_DIR.
+DEBUG="${STATUSLINE_DEBUG:-off}"
+DEBUG_DIR="${STATUSLINE_DEBUG_DIR:-/tmp/agy-statusline}"
 
 # Read JSON payload from stdin
 DATA="$(cat)"
+
+case "$DEBUG" in
+  [Oo][Ff][Ff]|0|[Ff][Aa][Ll][Ss][Ee]|[Nn][Oo]) ;;
+  *)
+    {
+      mkdir -p "$DEBUG_DIR"
+      DEBUG_MODEL="$(printf '%s' "$DATA" | jq -r '.model?.id // .model?.display_name // "unknown"' 2>/dev/null || echo unknown)"
+      DEBUG_MODEL="$(printf '%s' "$DEBUG_MODEL" | tr -c 'A-Za-z0-9._-' '_')"
+      printf '%s\n' "$DATA" > "$DEBUG_DIR/latest.json"
+      printf '%s\n' "$DATA" > "$DEBUG_DIR/${DEBUG_MODEL:-unknown}.json"
+    } 2>/dev/null || true
+    ;;
+esac
 
 # Extract fields using jq with optional chaining and @sh escaping for safety
 eval "$(echo "$DATA" | jq -r '
@@ -21,6 +39,7 @@ eval "$(echo "$DATA" | jq -r '
     ["gpt", "3p-wtu-daily"],
     ["gemini 4 neon", "gemini-google-teamfood-wtu-v2"],
     ["gemini neon next", "gemini-google-teamfood-wtu-v2"],
+    ["gemini neon", "gemini-google-teamfood-wtu-v2"],
     ["gemini helium", "gemini-google-teamfood-wtu-v2"],
     ["gemini 4 hydrogen", "gemini-google-teamfood-wtu-v2"],
     ["gemini 3.5 flash lite", "gemini-2.5-flash-lite"],
@@ -60,7 +79,10 @@ eval "$(echo "$DATA" | jq -r '
     ["gemini pro orchestrator", "gemini-5h"],
     ["gemini pro orchestrator", "gemini-weekly"],
     ["orchestrator", "gemini-5h"],
-    ["orchestrator", "gemini-weekly"]
+    ["orchestrator", "gemini-weekly"],
+    # Family fallbacks: picker labels drop or change the version ("Gemini Neon (XHigh)").
+    ["gemini", "gemini-5h"],
+    ["gemini", "gemini-weekly"]
   ] as $quota_table |
   ([$quota_table[] | . as $entry | select($model_lower | startswith($entry[0])) | $entry[1]]) as $table_buckets |
   ([$table_buckets[] | . as $bucket | select(($quota | has($bucket)) and $quota[$bucket] != null and ($quota[$bucket]?.disabled? != true)) | $quota[$bucket]] | .[0]) as $table_quota |

@@ -7,10 +7,15 @@
 
 Modes
 -----
-report   (default) Friction evidence digest + ``summary.json``; stores a snapshot so the next run can show deltas and
-         lists the open action items recorded in ``~/.gemini/improve-agy/actions.md``.
-session  Deep dive into one conversation (id prefix accepted) to back a specific action item with evidence.
-actions  Ledger of recorded action items: ``actions add <text>``, ``actions list``, ``actions done <n> [note]``.
+report   (default) Friction evidence digest + ``summary.json``; stores a scoped snapshot so the next run can show
+         deltas and lists open action items recorded in ``~/.gemini/improve-agy/actions.md``.
+events   Event-level queries over call streams (note: compact transcripts cut long arguments and outputs, so
+         ``--arg`` and ``--output`` can miss on them).
+rules    Case-insensitive line search across all instruction surfaces, following symlinks.
+session  Deep dive into one conversation (id prefix accepted; searches all kinds and ignores exclusions).
+actions  Ledger of recorded action items: ``add <text>``, ``list``, ``done <n> [note]``, ``note <n> <text>``,
+         ``applied <n> [where]``, ``withdraw <n> <reason>``.
+brains   Known brain registry: ``brains add <dir>``, ``brains list``.
 
 Everything runs locally and reads only ``<brain>/<conversation-id>/.system_generated/logs/transcript.jsonl``.
 Nothing is uploaded; transcripts are never modified.
@@ -18,8 +23,11 @@ Nothing is uploaded; transcripts are never modified.
 Examples
 --------
     uv run analyze_sessions.py report --days 30 --out-dir /tmp/improve-agy
+    uv run analyze_sessions.py events --tool '^edit_file$' --error 'target content not found'
+    uv run analyze_sessions.py rules --grep 'rejected .edit_file. call'
     uv run analyze_sessions.py session d6b91250
     uv run analyze_sessions.py actions add "Rule: ls before read_file · verify tool_errors_per_100_calls 1.5 → <0.8"
+    uv run analyze_sessions.py brains list
 """
 
 from __future__ import annotations
@@ -75,6 +83,21 @@ RULES_FILES: tuple[pathlib.Path, ...] = (
 TRANSCRIPT_REL = pathlib.Path(".system_generated") / "logs" / "transcript.jsonl"
 # First line of improve-agy's own labelling prompts; those sessions are skipped.
 TOOLING_MARKER = "Review card for session"
+# Automated-run markers: harness nudge text and opening-prompt finish instruction.
+NUDGE_TEXT = (
+    "You did not call any tools. You should continue calling tools until you've completed your task. "
+    "If you have completed your task call the finish tool."
+)
+FINISH_SUFFIX = "When you are done, call the finish tool with your result."
+# Precedence order for messages sitting between two identical calls.
+BETWEEN_NONE = 0
+BETWEEN_SYSTEM = 1
+BETWEEN_NUDGE = 2
+BETWEEN_USER = 3
+BETWEEN_LABELS: tuple[str, ...] = ("nothing", "system message", "harness nudge", "user turn")
+SNAPSHOT_SCHEMA = 2
+LEDGER_DATE_RE = re.compile(r"^- \[[ x-]\] (\d{4}-\d{2}-\d{2})\b")
+IMPROVE_AGY_REQUEST_RE = re.compile(r"^/improve-agy(?:\s|$)")
 
 IDLE_GAP_SECONDS = 600  # Gaps longer than this do not count as active time.
 RAPID_FOLLOWUP_SECONDS = 90
@@ -111,7 +134,8 @@ EXAMPLE_SESSIONS = 3
 EDIT_TOOLS = frozenset(
     {"edit_file", "write_file", "notebook_edit", "replace_file_content", "multi_replace_file_content"}
 )
-POLL_TOOLS = frozenset({"manage_task", "swarm_wait", "read_board"})
+POLL_TOOLS = frozenset({"manage_task"})
+BOARD_TOOLS = frozenset({"read_board", "swarm_wait"})
 READ_TOOLS = frozenset({"read_file", "view_file"})
 LARGE_USER_MESSAGE_CHARS = 4000  # A user turn longer than this is almost always a pasted log or document.
 READ_CHURN_MIN = 3  # Same file read this many times in one session.
@@ -417,7 +441,9 @@ class ToolCall:
         command: Shell command line when ``CommandLine`` was passed, otherwise None.
         command_key: Normalized ``binary [subcommand]`` key for shell commands, otherwise None.
         paths: Absolute filesystem paths appearing in tool arguments.
-        poll: True when this call is a polling status/list call against a background task or swarm.
+        poll: True when this call is a polling status/list call against a background task.
+        board: True when this call is a ``read_board`` or ``swarm_wait`` call.
+        between_prev: Strongest message kind between the previous call and this one.
     """
 
     step: int
@@ -428,6 +454,8 @@ class ToolCall:
     command_key: str | None
     paths: list[str]
     poll: bool = False
+    board: bool = False
+    between_prev: str = "nothing"
 
 
 @dataclasses.dataclass(slots=True)
@@ -444,6 +472,7 @@ class ToolResult:
         sandbox_block: True when the output or error indicates a sandbox or permission denial.
         excerpt: Informative tail excerpt kept only for failing or blocked results.
         structured_exit: True when ``exit_code`` came from the structured transcript field rather than output text.
+        board_empty: True when this result is a non-error ``read_board`` response with an empty ``messages`` array.
     """
 
     step: int
@@ -455,6 +484,7 @@ class ToolResult:
     sandbox_block: bool
     excerpt: str = ""
     structured_exit: bool = False
+    board_empty: bool = False
 
     @property
     def failed(self) -> bool:
@@ -526,7 +556,9 @@ class Session:
         conv_id: Full conversation identifier (directory name under the brain directory).
         brain: Brain source label (for example, ``antigravity`` or ``jetski``).
         path: Path to the underlying ``transcript.jsonl`` file.
-        kind: Session classification: ``user``, ``subagent``, ``tooling``, or ``empty``.
+        kind: Session classification: ``user``, ``subagent``, ``automated``, ``tooling``, or ``empty``.
+        original_kind: Unpromoted classification recorded before ``--include-*`` flags run.
+        brain_path: Resolved brain directory path owning this session's transcript.
         parent_id: Parent conversation ID for subagent sessions, otherwise None.
         brief: Opening brief text for subagent sessions.
         tz: Local timezone inferred from the first user request metadata (defaults to UTC).
@@ -545,9 +577,13 @@ class Session:
         tool_results: Ordered list of parsed tool results.
         active_seconds: Cumulative elapsed seconds across steps separated by at most ``IDLE_GAP_SECONDS``.
         max_streak: Longest streak of consecutive tool calls between user turns.
-        retries: Count of identical consecutive tool calls.
+        retries: Count of identical consecutive tool calls with no message in between.
         retry_tools: Counter of consecutive retry counts keyed by tool name.
-        polls: Count of polling tool calls.
+        rechecks_after_wakeup: Count of identical calls separated only by a system message (informational).
+        recheck_tools: Counter of re-check counts keyed by tool name.
+        polls: Count of ``manage_task`` status/list polling calls.
+        board_calls: Count of ``read_board`` and ``swarm_wait`` calls (informational).
+        board_reads_empty: Count of non-error ``read_board`` calls returning an empty ``messages`` array.
         last_step_type: Type string of the final transcript step.
         last_step_status: Status string of the final transcript step.
         last_tool: Name of the most recent tool called by the agent.
@@ -561,6 +597,10 @@ class Session:
     brain: str
     path: pathlib.Path
     kind: str = "user"
+    original_kind: str = "user"
+    role: str = "main"
+    worker: str = "main"
+    brain_path: pathlib.Path | None = None
     parent_id: str | None = None
     brief: str = ""
     tz: datetime.timezone = datetime.UTC
@@ -579,9 +619,17 @@ class Session:
     tool_results: list[ToolResult] = dataclasses.field(default_factory=list)
     active_seconds: float = 0.0
     max_streak: int = 0
+    nudges: int = 0
+    has_finish_call: bool = False
+    last_step_is_nudge: bool = False
+    last_result_finish_ok: bool = False
     retries: int = 0
     retry_tools: collections.Counter[str] = dataclasses.field(default_factory=collections.Counter)
+    rechecks_after_wakeup: int = 0
+    recheck_tools: collections.Counter[str] = dataclasses.field(default_factory=collections.Counter)
     polls: int = 0
+    board_calls: int = 0
+    board_reads_empty: int = 0
     last_step_type: str = ""
     last_step_status: str = ""
     last_tool: str = ""
@@ -792,12 +840,16 @@ class Session:
         """Best-effort description of how the session ended."""
         if self.last_step_status == "RUNNING":
             return "background task still running"
+        if self.last_step_is_nudge:
+            return "ended on a harness nudge"
         if self.last_step_type == "USER_INPUT":
             return "ended on a user message (cancelled or unanswered)"
         if self.last_tool == "ask_question":
             return "waiting on a question to the user"
         if self.last_step_status == "ERROR":
             return "ended on a tool error"
+        if self.last_result_finish_ok:
+            return "completed (finish tool)"
         if self.last_step_type == "PLANNER_RESPONSE":
             return "completed turn"
         return f"ended on {self.last_step_type or 'unknown'}"
@@ -882,13 +934,20 @@ def _parse_ts(raw: str | None) -> datetime.datetime | None:
     return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=datetime.UTC)
 
 
+_TRUNCATED_RE = re.compile(r"\n<truncated \d+ bytes>$")
+
+
 def _unquote(value: Any) -> Any:
     """Unwrap one level of JSON string quoting commonly present in transcript tool arguments."""
-    if isinstance(value, str) and len(value) >= 2 and value[0] == '"' and value[-1] == '"':
+    if not isinstance(value, str) or len(value) < 2 or value[0] != '"':
+        return value
+    if value[-1] == '"':
         try:
             return json.loads(value)
         except json.JSONDecodeError:
             return value[1:-1]
+    if _TRUNCATED_RE.search(value):
+        return re.sub(r'\\(["\\])', r"\1", value[1:])
     return value
 
 
@@ -1029,8 +1088,10 @@ def _extract_tool_call(step: int, ts: datetime.datetime, raw: Mapping[str, Any])
         elif isinstance(value, str) and ABS_PATH_RE.match(value) and len(value) < 400:
             paths.append(value)
     signature = f"{name}:{json.dumps(args, sort_keys=True, default=str)[:2000]}"
-    poll = name in POLL_TOOLS and str(args.get("Action", "status")).lower() in {"status", "list"}
-    return ToolCall(step, ts, name, signature, command, command_key(command) if command else None, paths, poll)
+    bare = name.removeprefix("default_api:")
+    poll = bare in POLL_TOOLS and str(args.get("Action", "status")).lower() in {"status", "list"}
+    board = bare in BOARD_TOOLS
+    return ToolCall(step, ts, name, signature, command, command_key(command) if command else None, paths, poll, board)
 
 
 def _score_correction(text: str) -> int:
@@ -1112,6 +1173,7 @@ class _ParseState:
     awaiting_reply: bool = False  # A human message arrived and no agent turn has answered it yet.
     streak: int = 0
     prev_signature: str | None = None
+    between_kind: int = BETWEEN_NONE
 
 
 def _apply_user_input(
@@ -1122,11 +1184,17 @@ def _apply_user_input(
     content: str,
     prev_status: str,
 ) -> None:
-    """Record one human ``USER_INPUT`` step and reset turn-level agent streak state."""
+    """Record one human ``USER_INPUT`` or harness nudge step and update message ordering state."""
     text = _request_text(content)
     tz = _tz_from_content(content)
     if tz is not None and not session.user_messages:
         session.tz = tz
+    if text == NUDGE_TEXT:
+        session.nudges += 1
+        session.last_step_is_nudge = True
+        state.between_kind = max(state.between_kind, BETWEEN_NUDGE)
+        state.pending.clear()
+        return
     message = UserMessage(step, ts, text, SLASH_RE.findall(content), SKILL_RE.findall(content))
     if session.user_messages:
         message.correction_score = _score_correction(text)
@@ -1139,7 +1207,7 @@ def _apply_user_input(
     state.awaiting_reply = True
     session.max_streak = max(session.max_streak, state.streak)
     state.streak = 0
-    state.prev_signature = None  # A re-run the user asked for is not an agent retry.
+    state.between_kind = max(state.between_kind, BETWEEN_USER)
     session.last_tool = ""
     state.pending.clear()
 
@@ -1183,11 +1251,20 @@ def _apply_planner_response(
         session.final_reply = content
     calls = [_extract_tool_call(step, ts, raw_call) for raw_call in row.get("tool_calls") or []]
     for call in calls:
+        if call.name.removeprefix("default_api:") == "finish":
+            session.has_finish_call = True
+        call.between_prev = BETWEEN_LABELS[state.between_kind]
         if call.signature == state.prev_signature:
-            session.retries += 1
-            session.retry_tools[call.name] += 1
+            if state.between_kind == BETWEEN_NONE:
+                session.retries += 1
+                session.retry_tools[call.name] += 1
+            elif state.between_kind == BETWEEN_SYSTEM:
+                session.rechecks_after_wakeup += 1
+                session.recheck_tools[call.name] += 1
         state.prev_signature = call.signature
+        state.between_kind = BETWEEN_NONE
         session.polls += int(call.poll)
+        session.board_calls += int(call.board)
     session.last_tool = calls[-1].name if calls else ""
     session.tool_calls.extend(calls)
     state.streak += len(calls)
@@ -1205,7 +1282,7 @@ def _apply_system_message(session: Session, content: str) -> None:
 
 
 def _finalize_session_kind(session: Session, streak: int) -> None:
-    """Finalize ``max_streak`` and classify empty, tooling, or subagent sessions."""
+    """Finalize ``max_streak`` and classify empty, tooling, subagent, automated, or user sessions."""
     session.max_streak = max(session.max_streak, streak)
     if session.steps == 0:
         session.kind = "empty"
@@ -1213,6 +1290,18 @@ def _finalize_session_kind(session: Session, streak: int) -> None:
         session.kind = "tooling"  # Improve-agy's own labelling runs must not analyze themselves.
     elif not session.user_messages and session.kind != "subagent":
         session.kind = "subagent"
+    elif session.kind != "subagent" and (
+        session.has_finish_call or session.nudges > 0 or session.user_messages[0].text.endswith(FINISH_SUFFIX)
+    ):
+        session.kind = "automated"
+    session.original_kind = session.kind
+    if session.original_kind == "automated":
+        # Later user-channel turns in automated runs are scripted harness prompts, not human corrections.
+        for message in session.user_messages:
+            message.correction_score = 0
+            message.rapid_followup = False
+            message.rapid_repeat = False
+            message.rapid_after_cancel = False
 
 
 def _record_step_timing(session: Session, state: _ParseState, ts: datetime.datetime, kind: str) -> None:
@@ -1241,7 +1330,12 @@ def parse_session(transcript: pathlib.Path, brain_label: str) -> Session:
     Returns:
         The populated ``Session`` instance for the transcript.
     """
-    session = Session(conv_id=transcript.parents[2].name, brain=brain_label, path=transcript)
+    session = Session(
+        conv_id=transcript.parents[2].name,
+        brain=brain_label,
+        path=transcript,
+        brain_path=transcript.parents[3].resolve(),
+    )
     state = _ParseState()
     with transcript.open(encoding="utf-8") as handle:
         for line in handle:
@@ -1259,20 +1353,34 @@ def parse_session(transcript: pathlib.Path, brain_label: str) -> Session:
                 kind = "SYSTEM_MESSAGE"  # System message delivered through a user step: treat it as one.
             prev_status = session.last_step_status
             session.last_step_type, session.last_step_status = kind, status
+            session.last_step_is_nudge = False
+            session.last_result_finish_ok = False
             if kind == "USER_INPUT":
                 _apply_user_input(session, state, step, ts, content, prev_status)
             elif kind == "PLANNER_RESPONSE":
                 _apply_planner_response(session, state, step, ts, row, content)
             elif kind == "GENERIC" and row.get("source") == "MODEL":
                 pending_call = state.pending.popleft() if state.pending else None
-                session.tool_results.append(_tool_result(step, ts, pending_call, row, content))
+                result = _tool_result(step, ts, pending_call, row, content)
+                if result.board_empty:
+                    session.board_reads_empty += 1
+                if (
+                    pending_call is not None
+                    and pending_call.name.removeprefix("default_api:") == "finish"
+                    and result.error is None
+                    and status != "ERROR"
+                ):
+                    session.last_result_finish_ok = True
+                session.tool_results.append(result)
             elif kind == "CHECKPOINT":
                 session.compactions += 1
             elif kind == "ERROR_MESSAGE" and (row.get("error") or row.get("error_code") is not None):
                 session.api_errors.append(str(row.get("error") or f"code {row['error_code']}")[:200])
                 session.api_error_codes.append(_int_or_none(row.get("error_code")))
-            elif kind == "SYSTEM_MESSAGE" and session.agent_turns == 0 and not session.user_messages:
-                _apply_system_message(session, content)
+            elif kind == "SYSTEM_MESSAGE":
+                state.between_kind = max(state.between_kind, BETWEEN_SYSTEM)
+                if session.agent_turns == 0 and not session.user_messages:
+                    _apply_system_message(session, content)
     _finalize_session_kind(session, state.streak)
     return session
 
@@ -1295,7 +1403,20 @@ def _tool_result(
     )
     excerpt = _output_excerpt(content) if (exit_code not in (None, 0) or error or sandbox) else ""
     background = bool(BACKGROUND_RE.search(content))
-    return ToolResult(step, ts, call, exit_code, error, background, sandbox, excerpt, structured is not None)
+    is_read_board = call is not None and call.name.removeprefix("default_api:") == "read_board"
+    board_empty = is_read_board and error is None and '"messages":[]' in re.sub(r"\s+", "", content)
+    return ToolResult(
+        step,
+        ts,
+        call,
+        exit_code,
+        error,
+        background,
+        sandbox,
+        excerpt,
+        structured is not None,
+        board_empty,
+    )
 
 
 def _int_or_none(value: Any) -> int | None:
@@ -1407,49 +1528,190 @@ def discover_transcripts(brains: Sequence[pathlib.Path]) -> list[tuple[pathlib.P
     return found
 
 
+def _load_session_scope() -> types.ModuleType:
+    """Import the sibling ``session_scope`` module lazily."""
+    import session_scope
+
+    return session_scope
+
+
+def _load_session_events() -> types.ModuleType:
+    """Import the sibling ``session_events`` module lazily."""
+    import session_events
+
+    return session_events
+
+
+def _load_instruction_rules() -> types.ModuleType:
+    """Import the sibling ``instruction_rules`` module lazily."""
+    import instruction_rules
+
+    return instruction_rules
+
+
+def load_session_scope(
+    args: argparse.Namespace,
+    *,
+    ignore_exclusions: bool = False,
+    include_all_kinds: bool = False,
+) -> tuple[list[Session], dict[str, Any]]:
+    """Parse transcripts in ``args.brain`` and apply parent chains, roles, exclusions, window, and kind filters.
+
+    Returns:
+        ``(sessions, scope_coverage)`` where ``scope_coverage`` carries automated exclusion totals,
+        explicit exclusion counts, per-brain coverage rows, and coverage warnings.
+    """
+    scope_mod = _load_session_scope()
+    events_mod = _load_session_events()
+    include_cli = bool(getattr(args, "include_cli", False))
+    brain_arg = getattr(args, "brain", None)
+    scanned = list(brain_arg or default_brains(include_cli=include_cli))
+    brain_overridden = bool(getattr(args, "brain_overridden", bool(brain_arg)))
+    since, until = _window(args)
+    started_since = _coerce_started_since(getattr(args, "started_since", None))
+
+    all_sessions: list[Session] = []
+    for transcript, label in discover_transcripts(scanned):
+        try:
+            all_sessions.append(parse_session(transcript, label))
+        except OSError as exc:
+            logger.warning("skipping %s: %s", transcript, exc)
+            continue
+
+    chains = scope_mod.build_parent_chains(all_sessions)
+    events_mod.assign_roles(all_sessions)
+    if include_all_kinds:
+        eligible = all_sessions
+    else:
+        eligible = [s for s in all_sessions if s.kind not in ("empty", "tooling") and s.ended is not None]
+
+    in_window = [
+        session
+        for session in eligible
+        if (since is None or (session.ended is not None and session.ended >= since))
+        and (until is None or (session.started is not None and session.started <= until))
+        and (started_since is None or (session.started is not None and session.started >= started_since))
+    ]
+
+    if ignore_exclusions:
+        excluded_count = 0
+        after_exclusion = in_window
+    else:
+        prefixes = tuple(getattr(args, "exclude_session", None) or ())
+        out_dir = getattr(args, "out_dir", None)
+        known = scope_mod.known_brains(
+            scanned,
+            default_brains=DEFAULT_BRAINS,
+            cli_brain=CLI_BRAIN,
+            state_dir=STATE_DIR,
+        )
+        exact_ids = scope_mod.infer_out_dir_exclusions(out_dir, known) if out_dir is not None else set()
+        after_exclusion = [
+            session
+            for session in in_window
+            if not scope_mod.is_excluded(
+                session.conv_id,
+                chains.get(session.conv_id, ()),
+                prefixes=prefixes,
+                exact_ids=exact_ids,
+            )
+        ]
+        excluded_count = len(in_window) - len(after_exclusion)
+
+    sessions_for_brain_coverage = list(after_exclusion)
+    automated_roots = {session.conv_id for session in all_sessions if session.original_kind == "automated"}
+    include_automated = bool(getattr(args, "include_automated", False))
+    include_subagents = bool(getattr(args, "include_subagents", False))
+
+    automated_dropped = 0
+    automated_subagents_dropped = 0
+    automated_included = 0
+    automated_context = 0
+    if include_all_kinds:
+        population = after_exclusion
+    elif include_automated:
+        population = after_exclusion
+        for session in population:
+            if session.original_kind == "automated":
+                automated_included += 1
+                session.kind = "user"
+            elif session.kind == "subagent" and include_subagents:
+                session.kind = "user"
+    else:
+        population = []
+        for session in after_exclusion:
+            in_auto_tree = session.original_kind == "automated" or any(
+                ancestor in automated_roots for ancestor in chains.get(session.conv_id, ())
+            )
+            if in_auto_tree:
+                if session.original_kind == "automated":
+                    automated_dropped += 1
+                else:
+                    automated_subagents_dropped += 1
+                automated_context += session.input_tokens + session.cache_read_tokens
+                continue
+            if session.kind == "subagent" and include_subagents:
+                session.kind = "user"
+            population.append(session)
+
+    workspace_filter = getattr(args, "workspace", None)
+    if workspace_filter and not include_all_kinds:
+        needle = workspace_filter.lower()
+        kept_roots = {
+            session.conv_id
+            for session in population
+            if session.kind == "user" and needle in session.workspace().lower()
+        }
+        population = [
+            session
+            for session in population
+            if session.conv_id in kept_roots
+            or any(ancestor in kept_roots for ancestor in chains.get(session.conv_id, ()))
+        ]
+
+    population.sort(key=_session_start_key)
+    if brain_overridden:
+        warn_if_empty = {pathlib.Path(path).expanduser().resolve() for path in scanned}
+    elif include_cli:
+        warn_if_empty = {CLI_BRAIN.expanduser().resolve()}
+    else:
+        warn_if_empty = set()
+    brain_rows, warnings = scope_mod.build_coverage_brains_and_warnings(
+        scanned,
+        sessions_for_brain_coverage,
+        default_brains=DEFAULT_BRAINS,
+        cli_brain=CLI_BRAIN,
+        state_dir=STATE_DIR,
+        since=since,
+        until=until,
+        started_since=started_since,
+        transcript_rel=TRANSCRIPT_REL,
+        display_path=_tilde,
+        warn_if_empty=warn_if_empty,
+    )
+    scope_coverage = {
+        "automated_sessions": automated_dropped,
+        "automated_subagent_sessions": automated_subagents_dropped,
+        "automated_included": automated_included,
+        "automated_context_tokens": automated_context,
+        "excluded_sessions": excluded_count,
+        "brains": brain_rows,
+        "warnings": warnings,
+    }
+    return population, scope_coverage
+
+
 def load_sessions(args: argparse.Namespace) -> list[Session]:
-    """Parse all transcripts in ``args.brain`` and apply window, workspace, and kind filters.
+    """Parse all transcripts in ``args.brain`` and apply window, workspace, exclusion, and kind filters.
 
     Args:
-        args: Parsed CLI namespace containing ``brain``, window options, ``workspace``, and ``include_subagents``.
+        args: Parsed CLI namespace containing ``brain``, window options, ``workspace``, ``exclude_session``,
+            ``include_subagents``, and ``include_automated``.
 
     Returns:
         Chronologically sorted list of matching user and subagent ``Session`` objects.
     """
-    sessions: list[Session] = []
-    since, until = _window(args)
-    started_since = _coerce_started_since(args.started_since)
-    for transcript, label in discover_transcripts(args.brain):
-        try:
-            session = parse_session(transcript, label)
-        except OSError as exc:
-            logger.warning("skipping %s: %s", transcript, exc)
-            continue
-        if session.kind == "empty" or session.ended is None:
-            continue
-        if session.kind == "tooling":
-            continue
-        if since is not None and session.ended < since:
-            continue
-        if until is not None and session.started is not None and session.started > until:
-            continue
-        if started_since is not None and (session.started is None or session.started < started_since):
-            continue
-        if session.kind == "subagent" and args.include_subagents:
-            session.kind = "user"  # Promote: analyze worker conversations like any other session.
-        sessions.append(session)  # Subagents stay flagged by kind so cost accounting can still see them.
-    if args.workspace:
-        needle = args.workspace.lower()
-        kept = {
-            session.conv_id for session in sessions if session.kind == "user" and needle in session.workspace().lower()
-        }
-        sessions = [
-            session
-            for session in sessions
-            if session.conv_id in kept
-            or (session.kind == "subagent" and (session.parent_id or "").split("/")[0] in kept)
-        ]
-    sessions.sort(key=_session_start_key)
+    sessions, _ = load_session_scope(args)
     return sessions
 
 
@@ -1586,6 +1848,7 @@ class _AggregateBuckets:
     sandbox_targets: Evidence = dataclasses.field(default_factory=Evidence)
     repeated: Evidence = dataclasses.field(default_factory=Evidence)
     retried: Evidence = dataclasses.field(default_factory=Evidence)
+    rechecks: Evidence = dataclasses.field(default_factory=Evidence)
     failing_checks: Evidence = dataclasses.field(default_factory=Evidence)
     read_churn: Evidence = dataclasses.field(default_factory=Evidence)
     edit_churn: Evidence = dataclasses.field(default_factory=Evidence)
@@ -1629,6 +1892,9 @@ def _record_session_evidence(
     for tool, count in session.retry_tools.items():
         for _ in range(count):
             buckets.retried.add(tool, session)
+    for tool, count in session.recheck_tools.items():
+        for _ in range(count):
+            buckets.rechecks.add(tool, session)
     for err, code in zip(session.api_errors, session.api_error_codes, strict=True):
         buckets.api_codes[_api_error_key(err, code)] += 1
 
@@ -1692,13 +1958,17 @@ def _accumulate_session(
     friction["rapid_repeats"] += rapid_repeats
     friction["rapid_after_cancel"] += session.rapid_after_cancel
     friction["retries"] += session.retries
+    friction["rechecks_after_wakeup"] += session.rechecks_after_wakeup
     friction["polls"] += session.polls
+    friction["board_calls"] += session.board_calls
+    friction["board_reads_empty"] += session.board_reads_empty
     friction["failed_commands"] += len(failed_commands)
     friction["tool_errors"] += len(tool_errors)
     friction["sandbox_blocks"] += len(sandbox_blocked)
     friction["compactions"] += session.compactions
     friction["api_errors"] += len(session.api_errors)
-    friction["unfinished_sessions"] += int(session.outcome != "completed turn")
+    friction["nudges"] += session.nudges
+    friction["unfinished_sessions"] += int(session.outcome not in ("completed turn", "completed (finish tool)"))
     friction["edit_fail_cycles"] += dev_loop["edit_fail_cycles"]
     friction["large_user_messages"] += pressure["large_user_messages"]
 
@@ -1712,12 +1982,16 @@ def _collect_session_aggregates(users: Sequence[Session], tz: datetime.timezone)
         "rapid_repeats": 0,
         "rapid_after_cancel": 0,
         "retries": 0,
+        "rechecks_after_wakeup": 0,
         "polls": 0,
+        "board_calls": 0,
+        "board_reads_empty": 0,
         "failed_commands": 0,
         "tool_errors": 0,
         "sandbox_blocks": 0,
         "compactions": 0,
         "api_errors": 0,
+        "nudges": 0,
         "unfinished_sessions": 0,
         "edit_fail_cycles": 0,
         "large_user_messages": 0,
@@ -1877,11 +2151,16 @@ def _build_friction_rates(
     }
 
 
-def aggregate(sessions: Sequence[Session]) -> dict[str, Any]:
+def aggregate(
+    sessions: Sequence[Session],
+    *,
+    scope_coverage: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     """Compute the cross-session summary used by both the digest and ``summary.json``.
 
     Args:
         sessions: Sequence of parsed user and subagent sessions in the reporting window.
+        scope_coverage: Optional coverage metadata returned by ``load_session_scope``.
 
     Returns:
         A JSON-serializable summary dict containing coverage, totals, ROI, friction counts/rates,
@@ -1928,7 +2207,21 @@ def aggregate(sessions: Sequence[Session]) -> dict[str, Any]:
             "structured_exit_code_pct": structured_exit_pct,
             "non_english_followups": non_english_followups,
             "non_english_followups_pct": _rate(non_english_followups, total_followups, 100),
+            **(
+                dict(scope_coverage)
+                if scope_coverage is not None
+                else {
+                    "automated_sessions": 0,
+                    "automated_subagent_sessions": 0,
+                    "automated_included": 0,
+                    "automated_context_tokens": 0,
+                    "excluded_sessions": 0,
+                    "brains": [],
+                    "warnings": [],
+                }
+            ),
         },
+        "roles": _load_session_events().build_roles_summary(sessions),
         "totals": _build_totals_summary(
             users,
             subagents,
@@ -1963,6 +2256,7 @@ def aggregate(sessions: Sequence[Session]) -> dict[str, Any]:
         "top_failed_commands": buckets.failed_cmds.top(15),
         "repeated_failures": buckets.repeated.top(10),
         "retries_by_tool": buckets.retried.top(10),
+        "rechecks_by_tool": buckets.rechecks.top(10),
         "sandbox_targets": buckets.sandbox_targets.top(10),
         "api_error_codes": dict(buckets.api_codes.most_common(10)),
     }
@@ -2043,6 +2337,9 @@ def session_record(session: Session) -> dict[str, Any]:
         "conv_id": session.conv_id,
         "brain": session.brain,
         "kind": session.kind,
+        "original_kind": session.original_kind,
+        "role": session.role,
+        "worker": session.worker,
         "parent_id": session.parent_id,
         "date": _local_date(session.started, session.tz) if session.started is not None else None,
         "start_local": session.started.astimezone(session.tz).strftime("%Y-%m-%d %H:%M")
@@ -2068,12 +2365,16 @@ def session_record(session: Session) -> dict[str, Any]:
             "rapid_repeats": rapid_repeats,
             "rapid_after_cancel": session.rapid_after_cancel,
             "retries": session.retries,
+            "rechecks_after_wakeup": session.rechecks_after_wakeup,
             "polls": session.polls,
+            "board_calls": session.board_calls,
+            "board_reads_empty": session.board_reads_empty,
             "failed_commands": failed_commands_count,
             "tool_errors": tool_errors_count,
             "sandbox_blocks": sandbox_blocks_count,
             "compactions": session.compactions,
             "api_errors": len(session.api_errors),
+            "nudges": session.nudges,
         },
         "repeated_failures": dict(session.repeated_failures),
         "max_autonomous_streak": session.max_streak,
@@ -2178,7 +2479,7 @@ def _render_digest_header(summary: Mapping[str, Any], args: argparse.Namespace) 
         else ""
     )
     subagent_note = "included" if args.include_subagents else "excluded from stats, counted in cost"
-    return [
+    parts = [
         f"# improve-agy evidence digest ({window})\n",
         f"Generated {summary['generated_at']} · timezone {summary['timezone']} · brains: "
         f"{', '.join(_tilde(brain) for brain in args.brain)}\n",
@@ -2186,6 +2487,51 @@ def _render_digest_header(summary: Mapping[str, Any], args: argparse.Namespace) 
         f"{subagent_note}), {coverage['first_day']} → {coverage['last_day']}, "
         f"{coverage['active_days']} active days{started_note}.\n",
     ]
+    left_out: list[str] = []
+    auto_n = coverage.get("automated_sessions", 0)
+    auto_sub_n = coverage.get("automated_subagent_sessions", 0)
+    if auto_n > 0 or auto_sub_n > 0:
+        auto_label = f"{auto_n} automated session{'s' if auto_n != 1 else ''}"
+        if auto_sub_n > 0:
+            pronoun = "it" if auto_n == 1 else "them"
+            auto_label += f" and {auto_sub_n} subagent{'s' if auto_sub_n != 1 else ''} below {pronoun}"
+        auto_label += f" ({_fmt_int(coverage.get('automated_context_tokens', 0))} context tokens)"
+        left_out.append(auto_label)
+    excl_n = coverage.get("excluded_sessions", 0)
+    if excl_n > 0:
+        left_out.append(f"{excl_n} session{'s' if excl_n != 1 else ''} by --exclude-session")
+    if left_out:
+        parts.append(f"Left out: {'; '.join(left_out)}.\n")
+    auto_inc = coverage.get("automated_included", 0)
+    if auto_inc > 0:
+        parts.append(
+            f"Included: {auto_inc} automated session{'s' if auto_inc != 1 else ''} "
+            "counted as user sessions (--include-automated).\n"
+        )
+    brain_rows = coverage.get("brains") or []
+    if brain_rows:
+        table_rows = [
+            [
+                _tilde(row["path"]),
+                row["status"],
+                "-" if row["user_sessions"] is None else row["user_sessions"],
+                "-" if row["automated_sessions"] is None else row["automated_sessions"],
+                "-" if row["subagent_sessions"] is None else row["subagent_sessions"],
+                "-" if row["single_turn_no_tool_sessions"] is None else row["single_turn_no_tool_sessions"],
+                row["transcripts_changed_in_window"],
+                row["newest_activity"] or "-",
+            ]
+            for row in brain_rows
+        ]
+        parts.append(
+            _table(
+                ["Brain", "Status", "User", "Automated", "Subagent", "1-turn no-tool", "Changed", "Newest"],
+                table_rows,
+            )
+        )
+    for warning in coverage.get("warnings") or []:
+        parts.append(f"{warning}\n")
+    return parts
 
 
 def _render_at_a_glance_section(summary: Mapping[str, Any]) -> list[str]:
@@ -2237,7 +2583,63 @@ def _render_at_a_glance_section(summary: Mapping[str, Any]) -> list[str]:
         ],
         *rule_rows,
     ]
-    return [_table(["Metric", "Value"], rows)]
+    parts = [_table(["Metric", "Value"], rows)]
+    roles = summary.get("roles") or []
+    if roles:
+        shown_roles = list(roles[:12])
+        rest_roles = roles[12:]
+        role_rows = [
+            [
+                entry["role"],
+                entry["sessions"],
+                _fmt_int(entry["agent_turns"]),
+                _fmt_int(entry["context_tokens"]),
+                _fmt_int(entry["uncached_tokens"]),
+                f"{entry['uncached_share_pct']}%",
+                _fmt_int(entry["context_tokens_per_turn"]),
+                f"{entry['break_even_factor']:.4g}",
+            ]
+            for entry in shown_roles
+        ]
+        if rest_roles:
+            other_sessions = sum(entry["sessions"] for entry in rest_roles)
+            other_turns = sum(entry["agent_turns"] for entry in rest_roles)
+            other_context = sum(entry["context_tokens"] for entry in rest_roles)
+            other_uncached = sum(entry["uncached_tokens"] for entry in rest_roles)
+            total_uncached = sum(entry["uncached_tokens"] for entry in roles)
+            other_share = round(100 * other_uncached / total_uncached, 1) if total_uncached > 0 else 0.0
+            other_cpt = round(other_context / other_turns) if other_turns > 0 else 0
+            other_be = round(other_turns / other_cpt, 6) if other_cpt > 0 else 0.0
+            label = f"other ({len(rest_roles)} role{'s' if len(rest_roles) != 1 else ''})"
+            role_rows.append(
+                [
+                    label,
+                    other_sessions,
+                    _fmt_int(other_turns),
+                    _fmt_int(other_context),
+                    _fmt_int(other_uncached),
+                    f"{other_share}%",
+                    _fmt_int(other_cpt),
+                    f"{other_be:.4g}",
+                ]
+            )
+        parts.append(
+            "\nBy role (for role-scoped rule ROI):\n\n"
+            + _table(
+                [
+                    "Role",
+                    "Sessions",
+                    "Agent turns",
+                    "Context tokens",
+                    "Uncached tokens",
+                    "Uncached share",
+                    "Ctx / turn",
+                    "Break-even factor",
+                ],
+                role_rows,
+            )
+        )
+    return parts
 
 
 def _render_non_english_note(coverage: Mapping[str, Any], cards: Mapping[str, Any] | None) -> str | None:
@@ -2303,10 +2705,21 @@ def _render_friction_signals_section(summary: Mapping[str, Any]) -> list[str]:
                 f"{rates['retries_per_100_calls']} per 100 calls",
             ],
             [
-                "Polling calls (manage_task/swarm_wait/read_board)",
+                "Re-checks after wake-up (informational)",
+                friction["rechecks_after_wakeup"],
+                "",
+            ],
+            [
+                "Polling calls (manage_task status/list)",
                 friction["polls"],
                 f"{rates['polls_per_session']} per session",
             ],
+            [
+                "Board calls: read_board/swarm_wait (informational)",
+                friction["board_calls"],
+                f"{friction['board_reads_empty']} empty read_board",
+            ],
+            *([["Harness nudges (automated runs)", friction["nudges"], ""]] if friction.get("nudges", 0) > 0 else []),
             [
                 "Failed shell commands (exit != 0)",
                 friction["failed_commands"],
@@ -2539,9 +2952,56 @@ def _render_deltas_section(deltas: Mapping[str, Any]) -> list[str]:
     return [f"{note}\n"]
 
 
-def _render_actions_section() -> list[str]:
+def _is_improve_agy_run(session: Session) -> bool:
+    """Return whether any human user turn in ``session`` invoked the ``improve-agy`` skill."""
+    return any(
+        "/improve-agy" in message.slash_commands
+        or "improve-agy" in message.skills
+        or IMPROVE_AGY_REQUEST_RE.match(message.text) is not None
+        for message in session.user_messages
+    )
+
+
+def _ledger_creation_dates() -> list[str]:
+    """Return the creation date (right after checkbox) for each ledger line."""
+    if not ACTIONS_FILE.is_file():
+        return []
+    dates: list[str] = []
+    for line in ACTIONS_FILE.read_text(encoding="utf-8").splitlines():
+        match = LEDGER_DATE_RE.match(line)
+        if match is not None:
+            dates.append(match.group(1))
+    return dates
+
+
+def _render_earlier_runs(users: Sequence[Session]) -> str:
+    """Render the table of earlier ``improve-agy`` runs in scope for digest section 10."""
+    runs = [session for session in users if _is_improve_agy_run(session)]
+    if not runs:
+        return ""
+    creation_dates = _ledger_creation_dates()
+    rows: list[list[Any]] = []
+    for session in runs:
+        start_day = _local_date(session.started, session.tz) if session.started is not None else ""
+        end_day = _local_date(session.ended, session.tz) if session.ended is not None else start_day
+        artifact = session.path.parents[2] / "improve-agy-actions.md"
+        artifact_cell = _tilde(artifact) if artifact.is_file() else "-"
+        ledger_count = sum(1 for day in creation_dates if start_day <= day <= end_day) if start_day else 0
+        flag = "no ledger lines" if ledger_count == 0 else ""
+        rows.append([start_day or "-", f"`{session.short_id}`", artifact_cell, ledger_count, flag])
+    return "\n### Earlier improve-agy runs in this window\n\n" + _table(
+        ["Date", "Session", "Artifact", "Ledger lines", "Flag"],
+        rows,
+    )
+
+
+def _render_actions_section(users: Sequence[Session] = ()) -> list[str]:
     """Render section 10 (Action items recorded by previous runs) of the digest."""
-    return [_actions_tail() or f"None yet (file: {_tilde(ACTIONS_FILE)}).\n"]
+    parts = [_actions_tail() or f"None yet (file: {_tilde(ACTIONS_FILE)}).\n"]
+    earlier = _render_earlier_runs(users)
+    if earlier:
+        parts.append(earlier)
+    return parts
 
 
 def render_digest(
@@ -2575,7 +3035,7 @@ def render_digest(
         ("Where the work happens (for placing rules)", _render_workspaces_section(summary)),
         ("Judged evidence (review cards)", _render_cards_section(summary)),
         ("Since last run", _render_deltas_section(deltas)),
-        ("Action items recorded by previous runs", _render_actions_section()),
+        ("Action items recorded by previous runs", _render_actions_section(users)),
     ]
     out = _render_digest_header(summary, args)
     for index, (title, parts) in enumerate(sections, start=1):
@@ -3321,142 +3781,412 @@ TRACKED_METRICS = types.MappingProxyType(
 )
 
 
-def save_snapshot(summary: Mapping[str, Any], args: argparse.Namespace) -> dict[str, Any]:
-    """Persist this run's summary and compute deltas against the previous same-window snapshot.
+def snapshot_scope(args: argparse.Namespace) -> dict[str, Any]:
+    """Return the canonical scope dictionary identifying a snapshot baseline chain."""
+    return _load_session_scope().snapshot_scope(args)
 
-    Snapshots are only comparable when they cover the same population, so filtered runs (``--workspace``,
-    ``--since``/``--until``, ``--started-since``, ``--include-subagents``, ``--include-cli``, custom ``--brain``)
-    neither write nor read a baseline.
+
+def snapshot_scope_key(scope: Mapping[str, Any]) -> str:
+    """Return the 8-hex-digit SHA-1 key for ``scope``."""
+    return _load_session_scope().snapshot_scope_key(scope)
+
+
+def snapshot_suffix(
+    days: int | None,
+    *,
+    brains: str | Sequence[pathlib.Path | str] = "default",
+    workspace: str | None = None,
+    include_subagents: bool = False,
+    include_automated: bool = False,
+) -> str:
+    """Return the snapshot file-name suffix ``d<days>-<key>.json`` for a scope."""
+    return _load_session_scope().snapshot_suffix(
+        days,
+        brains=brains,
+        workspace=workspace,
+        include_subagents=include_subagents,
+        include_automated=include_automated,
+    )
+
+
+def save_snapshot(summary: Mapping[str, Any], args: argparse.Namespace) -> dict[str, Any]:
+    """Persist this run's summary under its scope key and compute deltas against the prior schema-2 snapshot.
+
+    Only explicit date-bound windows (``--since``/``--until``, ``--started-since``) skip snapshots. Runs differing
+    by brain set, ``--workspace``, ``--include-subagents``, or ``--include-automated`` keep separate chains.
 
     Args:
         summary: Aggregated report dictionary to persist.
-        args: Parsed CLI namespace indicating window length and active filters.
+        args: Parsed CLI namespace indicating window length, scope, and active filters.
 
     Returns:
-        A dict with ``previous_generated_at`` and per-metric ``metrics`` deltas, a ``note`` when skipped,
-        or an empty dict when no prior snapshot exists.
+        A dict with ``previous_generated_at`` and per-metric ``metrics`` deltas, or a ``note`` when skipped
+        or when no prior schema-2 baseline exists for this scope.
     """
     filters = [
         name
         for name, active in (
-            ("--workspace", args.workspace),
             ("--since/--until", args.since or args.until),
             ("--started-since", args.started_since),
-            ("--include-subagents", args.include_subagents),
-            ("--include-cli", args.include_cli),
-            ("--brain", args.brain_overridden),
         )
         if active
     ]
     if filters:
-        return {
-            "note": f"Snapshot skipped: {', '.join(filters)} changes the population; deltas need an unfiltered run."
-        }
+        return {"note": f"Snapshot skipped: {', '.join(filters)} changes the window bounds; deltas need a --days run."}
+    scope_mod = _load_session_scope()
+    scope = scope_mod.snapshot_scope(args)
+    key = scope_mod.snapshot_scope_key(scope)
+    tag = f"d{args.days}-{key}"
     snap_dir = STATE_DIR / "snapshots"
     snap_dir.mkdir(parents=True, exist_ok=True)
-    tag = f"d{args.days}"
-    previous = sorted(snap_dir.glob(f"*-{tag}.json"))
-    stamp = datetime.datetime.now().strftime("%Y%m%dT%H%M%S")
-    (snap_dir / f"{stamp}-{tag}.json").write_text(json.dumps(summary, indent=1, default=str), encoding="utf-8")
-    if not previous:
-        return {}
-    try:
-        old = json.loads(previous[-1].read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
+    old = scope_mod.load_scope_baseline(snap_dir, tag)
+    stamp = datetime.datetime.now(datetime.UTC).strftime("%Y%m%dT%H%M%S%f")
+    payload = {**summary, "snapshot_schema": SNAPSHOT_SCHEMA, "scope": scope}
+    (snap_dir / f"{stamp}-{tag}.json").write_text(json.dumps(payload, indent=1, default=str), encoding="utf-8")
+    if old is None:
+        return {
+            "note": (
+                f"No earlier snapshot (schema {SNAPSHOT_SCHEMA}) for scope {tag} "
+                f"({json.dumps(scope, sort_keys=True)}); trends start with the next run."
+            )
+        }
     metrics: dict[str, Any] = {}
-    for name, (section, key) in TRACKED_METRICS.items():
-        before, now = old.get(section, {}).get(key), summary.get(section, {}).get(key)
+    for name, (section, metric_key) in TRACKED_METRICS.items():
+        before, now = old.get(section, {}).get(metric_key), summary.get(section, {}).get(metric_key)
         numeric = isinstance(before, int | float) and isinstance(now, int | float)
         metrics[name] = {"previous": before, "now": now, "delta": round(now - before, 3) if numeric else "n/a"}
     return {"previous_generated_at": old.get("generated_at"), "metrics": metrics}
 
 
 # --------------------------------------------------------------------------------------------------------------------
-# Action-item ledger
+# Action-item ledger and brain registry
 # --------------------------------------------------------------------------------------------------------------------
+def _parse_item_number(words: Sequence[str], total: int) -> int:
+    number = int(words[0]) if words and words[0].isdigit() else 0
+    return number if 1 <= number <= total else 0
+
+
 def actions_command(args: argparse.Namespace) -> str:
-    """Append, list, or check off action items in ``~/.gemini/improve-agy/actions.md``.
+    """Manage action items in ``~/.gemini/improve-agy/actions.md``.
+
+    Supports ``add <text>``, ``list``, ``done <n> [note]``, ``note <n> <text>``, ``applied <n> [where]``,
+    and ``withdraw <n> <reason>`` (open items only).
 
     Args:
-        args: Parsed CLI namespace containing ``verb`` (``add``, ``list``, ``done``) and ``words``.
+        args: Parsed CLI namespace containing ``verb`` and ``words``.
 
     Returns:
-        Human-readable confirmation or numbered action-item listing.
+        Human-readable confirmation, usage hint, or numbered action-item listing.
     """
     ACTIONS_FILE.parent.mkdir(parents=True, exist_ok=True)
     lines = ACTIONS_FILE.read_text(encoding="utf-8").splitlines() if ACTIONS_FILE.is_file() else []
+    today = datetime.datetime.now().strftime("%Y-%m-%d")
     if args.verb == "add":
         text = " ".join(args.words).strip()
         if not text:
             return "nothing to add: pass the item text\n"
-        entry = f"- [ ] {datetime.datetime.now().strftime('%Y-%m-%d')} · {text}"
+        entry = f"- [ ] {today} · {text}"
         lines.append(entry)
         ACTIONS_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
         return f"recorded as item {sum(1 for line in lines if line.startswith('- ['))}: {entry}\n"
+    items = [idx for idx, line in enumerate(lines) if line.startswith("- [")]
     if args.verb == "done":
-        items = [idx for idx, line in enumerate(lines) if line.startswith("- [")]
-        number = int(args.words[0]) if args.words and args.words[0].isdigit() else 0
-        if not 1 <= number <= len(items):
+        number = _parse_item_number(args.words, len(items))
+        if number == 0:
             return f"usage: actions done <n> [note]; {len(items)} items recorded\n"
         idx = items[number - 1]
         note = " ".join(args.words[1:]).strip()
         lines[idx] = lines[idx].replace("- [ ]", "- [x]", 1) + (f" · {note}" if note else "")
         ACTIONS_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
         return f"checked off item {number}: {lines[idx]}\n"
+    if args.verb == "note":
+        number = _parse_item_number(args.words, len(items))
+        text = " ".join(args.words[1:]).strip()
+        if number == 0 or not text:
+            return f"usage: actions note <n> <text>; {len(items)} items recorded\n"
+        idx = items[number - 1]
+        lines[idx] = f"{lines[idx]} · note {today}: {text}"
+        ACTIONS_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return f"noted item {number}: {lines[idx]}\n"
+    if args.verb == "applied":
+        number = _parse_item_number(args.words, len(items))
+        if number == 0:
+            return f"usage: actions applied <n> [where]; {len(items)} items recorded\n"
+        idx = items[number - 1]
+        where = " ".join(args.words[1:]).strip()
+        suffix = f" · applied {today}: {where}" if where else f" · applied {today}"
+        lines[idx] = f"{lines[idx]}{suffix}"
+        ACTIONS_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return f"marked item {number} applied: {lines[idx]}\n"
+    if args.verb == "withdraw":
+        number = _parse_item_number(args.words, len(items))
+        reason = " ".join(args.words[1:]).strip()
+        if number == 0 or not reason:
+            return f"usage: actions withdraw <n> <reason>; {len(items)} items recorded\n"
+        idx = items[number - 1]
+        if not lines[idx].startswith("- [ ]"):
+            return f"usage: actions withdraw <n> <reason>; item {number} is not open\n"
+        lines[idx] = lines[idx].replace("- [ ]", "- [-]", 1) + f" · withdrawn {today}: {reason}"
+        ACTIONS_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return f"withdrew item {number}: {lines[idx]}\n"
     numbered = [
         f"{num}. {line}" for num, line in enumerate((line for line in lines if line.startswith("- [")), start=1)
     ]
     return ("\n".join(numbered) + "\n") if numbered else f"no action items recorded yet ({_tilde(ACTIONS_FILE)})\n"
 
 
+def _existing_dir(raw: str) -> pathlib.Path:
+    """Validate that a CLI argument points to an existing directory."""
+    path = pathlib.Path(raw).expanduser()
+    if not path.is_dir():
+        raise argparse.ArgumentTypeError(f"not a directory: {raw}")
+    return path.resolve()
+
+
+def brains_command(args: argparse.Namespace) -> str:
+    """Register or list known brain directories."""
+    scope_mod = _load_session_scope()
+    if args.brains_verb == "add":
+        added, resolved = scope_mod.register_brain(STATE_DIR, args.directory)
+        return f"registered {_tilde(resolved)}\n" if added else f"already registered: {_tilde(resolved)}\n"
+    return scope_mod.format_brains_list(
+        default_brains=DEFAULT_BRAINS,
+        cli_brain=CLI_BRAIN,
+        state_dir=STATE_DIR,
+        transcript_rel=TRANSCRIPT_REL,
+        display_path=_tilde,
+        table_fn=_table,
+    )
+
+
 # --------------------------------------------------------------------------------------------------------------------
 # CLI
 # --------------------------------------------------------------------------------------------------------------------
-def build_parser() -> argparse.ArgumentParser:
-    """Build and return the argument parser for the ``analyze_sessions.py`` CLI."""
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.set_defaults(started_since=None)
-    common = argparse.ArgumentParser(add_help=False)
-    common.add_argument("--days", type=int, default=None, help="look-back window in days (0 = all time; default 30)")
-    common.add_argument("--since", help="start date YYYY-MM-DD (overrides --days)")
-    common.add_argument("--until", help="end date YYYY-MM-DD (inclusive)")
-    common.add_argument(
+def add_scope_arguments(parser: argparse.ArgumentParser, *, default_days: int | None = 30) -> None:
+    """Register the shared session-scope flags on ``parser``."""
+    parser.add_argument(
+        "--days",
+        type=int,
+        default=default_days,
+        help="look-back window in days (0 = all time; default %(default)s)",
+    )
+    parser.add_argument("--since", help="start date YYYY-MM-DD (overrides --days)")
+    parser.add_argument("--until", help="end date YYYY-MM-DD (inclusive)")
+    parser.add_argument(
         "--started-since",
         type=_parse_started_since,
         default=None,
         help="keep only sessions whose first step is at or after this local date or datetime (YYYY-MM-DD[THH:MM])",
     )
-    common.add_argument("--brain", type=pathlib.Path, action="append", help="brain directory to scan (repeatable)")
-    common.add_argument("--workspace", help="only sessions whose inferred workspace contains this text")
-    common.add_argument(
+    parser.add_argument("--brain", type=pathlib.Path, action="append", help="brain directory to scan (repeatable)")
+    parser.add_argument("--workspace", help="only sessions whose inferred workspace contains this text")
+    parser.add_argument(
         "--include-subagents",
         action="store_true",
         help="treat subagent/worker conversations as sessions",
     )
-    common.add_argument(
+    parser.add_argument(
         "--include-cli",
         action="store_true",
-        help="include ~/.gemini/antigravity-cli/brain sessions, including headless agy --print runs",
+        help="include ~/.gemini/antigravity-cli/brain (automated runs stay excluded without --include-automated)",
     )
-    common.add_argument(
+    parser.add_argument(
+        "--include-automated",
+        action="store_true",
+        help="promote automated sessions to user sessions (descendants remain subagents)",
+    )
+    parser.add_argument(
+        "--exclude-session",
+        action="append",
+        default=[],
+        help="exclude a session (full id or prefix) and its descendants (repeatable)",
+    )
+
+
+def _parse_regex(raw: str) -> re.Pattern[str]:
+    """Compile a case-insensitive regex argument or raise an argparse error."""
+    try:
+        return re.compile(raw, re.IGNORECASE)
+    except re.error as exc:
+        raise argparse.ArgumentTypeError(f"invalid regex {raw!r}: {exc}") from exc
+
+
+def _parse_arg_selector(raw: str) -> tuple[str, re.Pattern[str]]:
+    """Parse ``KEY=REGEX`` for ``events --arg``."""
+    if "=" not in raw:
+        raise argparse.ArgumentTypeError(f"invalid --arg selector {raw!r}; expected KEY=REGEX")
+    key, pattern = raw.split("=", 1)
+    if not key:
+        raise argparse.ArgumentTypeError(f"invalid --arg selector {raw!r}; key must not be empty")
+    return key, _parse_regex(pattern)
+
+
+def events_command(args: argparse.Namespace) -> str:
+    """Run an event-level query over the scoped session population."""
+    events_mod = _load_session_events()
+    if args.kind and "automated" in args.kind:
+        args.include_automated = True
+    args.brain_overridden = bool(args.brain)
+    args.brain = args.brain or default_brains(include_cli=args.include_cli)
+    sessions, _ = load_session_scope(args)
+    selectors = {
+        "tool": args.tool,
+        "args": args.arg,
+        "command": args.command,
+        "error": args.error,
+        "output": args.output,
+        "failed": args.failed,
+        "repeat": args.repeat,
+    }
+    query_meta = {
+        "selectors": {
+            "tool": args.tool.pattern if args.tool is not None else None,
+            "arg": [f"{k}={p.pattern}" for k, p in args.arg],
+            "command": args.command.pattern if args.command is not None else None,
+            "error": args.error.pattern if args.error is not None else None,
+            "output": args.output.pattern if args.output is not None else None,
+            "failed": bool(args.failed),
+            "repeat": bool(args.repeat),
+            "kind": list(args.kind or ()),
+            "event_since": args.event_since.isoformat() if args.event_since is not None else None,
+        },
+        "scope": {
+            "days": args.days,
+            "since": args.since,
+            "until": args.until,
+            "workspace": args.workspace,
+            "include_subagents": args.include_subagents,
+            "include_cli": args.include_cli,
+            "include_automated": args.include_automated,
+            "exclude_session": list(args.exclude_session or ()),
+            "brains": [_tilde(path) for path in args.brain],
+        },
+    }
+    result = events_mod.query_events(
+        sessions,
+        selectors=selectors,
+        kinds=args.kind,
+        event_since=args.event_since,
+        context_n=args.context,
+        limit=args.limit,
+        query_meta=query_meta,
+    )
+    if args.json:
+        return json.dumps(result, indent=2, default=str) + "\n"
+    return events_mod.render_events(result, _table)
+
+
+def rules_command(args: argparse.Namespace) -> str:
+    """Search every instruction surface (following symlinks, deduplicated)."""
+    rules_mod = _load_instruction_rules()
+    result = rules_mod.search_rules(
+        args.grep,
+        rules_files=RULES_FILES,
+        state_dir=STATE_DIR,
+        roots=args.root,
+        display_path=_tilde,
+        one_line=_one_line,
+    )
+    if args.json:
+        return json.dumps(result, indent=2, default=str) + "\n"
+    return rules_mod.render_rules(result)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build and return the argument parser for the ``analyze_sessions.py`` CLI."""
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.set_defaults(started_since=None)
+
+    sub = parser.add_subparsers(dest="mode")
+    report = sub.add_parser("report", help="evidence digest (default; options go after the mode)")
+    add_scope_arguments(report, default_days=30)
+    report.add_argument(
         "--out-dir",
         type=pathlib.Path,
         default=STATE_DIR / "out",
         help="where digest.md / summary.json are written",
     )
-    common.add_argument("--max-excerpts", type=int, default=20, help="max correction excerpts in the digest")
-    common.add_argument("-v", "--verbose", action="store_true")
-
-    sub = parser.add_subparsers(dest="mode")
-    report = sub.add_parser("report", parents=[common], help="evidence digest (default; options go after the mode)")
+    report.add_argument("--max-excerpts", type=int, default=20, help="max correction excerpts in the digest")
+    report.add_argument("-v", "--verbose", action="store_true")
     report.add_argument("--no-snapshot", action="store_true", help="skip writing a snapshot / trend deltas")
     report.add_argument("--json", action="store_true", help="print summary.json to stdout instead of the digest")
-    session = sub.add_parser("session", parents=[common], help="deep dive into one conversation (all time by default)")
+
+    session = sub.add_parser("session", help="deep dive into one conversation (all time by default)")
+    add_scope_arguments(session, default_days=0)
+    session.add_argument(
+        "--out-dir",
+        type=pathlib.Path,
+        default=STATE_DIR / "out",
+        help="unused for session lookup; kept for compatibility",
+    )
+    session.add_argument("--max-excerpts", type=int, default=20, help="max correction excerpts")
+    session.add_argument("-v", "--verbose", action="store_true")
     session.add_argument("conv_id", help="conversation id or unique prefix")
-    actions = sub.add_parser("actions", help="record or check off action items in the ledger")
-    actions.add_argument("verb", choices=["add", "list", "done"])
-    actions.add_argument("words", nargs="*", help="'add': item text; 'done': item number then an optional note")
+
+    actions = sub.add_parser("actions", help="record, annotate, apply, withdraw, or check off action items")
+    actions.add_argument("verb", choices=["add", "list", "done", "note", "applied", "withdraw"])
+    actions.add_argument(
+        "words",
+        nargs="*",
+        help="'add': text; 'done'/'note'/'applied'/'withdraw': item number then note/where/reason",
+    )
+
+    brains = sub.add_parser("brains", help="register or list known brain directories")
+    brains_sub = brains.add_subparsers(dest="brains_verb", required=True)
+    brains_add = brains_sub.add_parser("add", help="register an additional brain directory (not scanned by default)")
+    brains_add.add_argument("directory", type=_existing_dir, help="existing brain directory to register")
+    brains_sub.add_parser("list", help="list known brain directories")
+
+    events = sub.add_parser(
+        "events",
+        help="query call-level events (compact transcripts truncate long args and outputs)",
+        description=(
+            "Query call-level events across scoped sessions using original kinds (no promotion). "
+            "Compact transcripts truncate long arguments and outputs, so --arg and --output can miss on them."
+        ),
+    )
+    add_scope_arguments(events, default_days=30)
+    events.add_argument("--tool", type=_parse_regex, default=None, help="base selector: tool name regex")
+    events.add_argument(
+        "--arg",
+        type=_parse_arg_selector,
+        action="append",
+        default=[],
+        help="base selector: KEY=REGEX against unquoted argument value (repeatable)",
+    )
+    events.add_argument("--command", type=_parse_regex, default=None, help="base selector: shell command/key regex")
+    events.add_argument("--error", type=_parse_regex, default=None, help="outcome selector: full error or failed tail")
+    events.add_argument("--output", type=_parse_regex, default=None, help="outcome selector: result text regex")
+    events.add_argument("--failed", action="store_true", help="outcome selector: error, failed command, or sandbox")
+    events.add_argument("--repeat", action="store_true", help="outcome selector: identical to previous call")
+    events.add_argument(
+        "--kind",
+        action="append",
+        choices=["user", "subagent", "automated"],
+        default=[],
+        help="filter by original kind (repeatable; 'automated' implies --include-automated)",
+    )
+    events.add_argument(
+        "--event-since",
+        type=_parse_started_since,
+        default=None,
+        help="drop base calls and events before this local date or datetime (YYYY-MM-DD[THH:MM])",
+    )
+    events.add_argument("--context", type=int, default=0, help="timeline entries on each side of each sample (max 5)")
+    events.add_argument("--limit", type=int, default=5, help="max sample events spread across sessions")
+    events.add_argument("--json", action="store_true", help="emit JSON instead of text")
+    events.add_argument("-v", "--verbose", action="store_true")
+
+    rules = sub.add_parser("rules", help="search all instruction surfaces (follows symlinks)")
+    rules.add_argument("--grep", type=_parse_regex, required=True, help="case-insensitive line regex")
+    rules.add_argument(
+        "--root",
+        type=pathlib.Path,
+        action="append",
+        default=[],
+        help="workspace root to include in the search (repeatable)",
+    )
+    rules.add_argument("--json", action="store_true", help="emit JSON instead of text")
     return parser
 
 
@@ -3510,17 +4240,42 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.mode == "actions":
         sys.stdout.write(actions_command(args))
         return 0
+    if args.mode == "brains":
+        sys.stdout.write(brains_command(args))
+        return 0
+    if args.mode == "rules":
+        sys.stdout.write(rules_command(args))
+        return 0
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.WARNING, format="%(levelname)s %(message)s")
+    if args.mode == "events":
+        has_selector = (
+            any(
+                (
+                    args.tool is not None,
+                    args.arg,
+                    args.command is not None,
+                    args.error is not None,
+                    args.output is not None,
+                )
+            )
+            or args.failed
+            or args.repeat
+        )
+        if not has_selector:
+            parser.error("at least one selector is required")
+        sys.stdout.write(events_command(args))
+        return 0
     if args.days is None:
-        args.days = 0 if args.mode == "session" else 30  # Per-mode defaults; parents=[common] share one Action.
+        args.days = 0 if args.mode == "session" else 30  # Per-mode defaults; keep fallback for direct callers.
     args.brain_overridden = bool(args.brain)
     args.brain = args.brain or default_brains(include_cli=args.include_cli)
 
-    sessions = load_sessions(args)
     if args.mode == "session":
+        sessions, _ = load_session_scope(args, ignore_exclusions=True, include_all_kinds=True)
         sys.stdout.write(render_session(sessions, args))
         return 0
-    summary = aggregate(sessions)
+    sessions, scope_coverage = load_session_scope(args)
+    summary = aggregate(sessions, scope_coverage=scope_coverage)
     summary["sessions"] = [session_record(session) for session in sessions]
     summary["cards"] = _cards_summary(sessions)
     summary["friction_rates"]["card_corrections_per_100_user_msgs"] = (

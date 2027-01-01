@@ -174,9 +174,12 @@ def test_digest_section2_with_cards_shows_multilingual_rate_and_tracks_delta(
     snapshots.mkdir(parents=True)
     previous = {
         "generated_at": "2026-01-01T00:00:00+00:00",
+        "snapshot_schema": analyze_sessions.SNAPSHOT_SCHEMA,
         "friction_rates": {"card_corrections_per_100_user_msgs": 20.0},
     }
-    (snapshots / "20260101T000000-d0.json").write_text(json.dumps(previous), encoding="utf-8")
+    (snapshots / f"20260101T000000-{analyze_sessions.snapshot_suffix(0)}").write_text(
+        json.dumps(previous), encoding="utf-8"
+    )
 
     run = run_report(snapshot=True)
     summary = run.summary

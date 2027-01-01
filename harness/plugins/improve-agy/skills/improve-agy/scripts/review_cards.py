@@ -58,6 +58,7 @@ READ_CHURN = analyze_sessions.READ_CHURN_MIN
 EDIT_CHURN = analyze_sessions.EDIT_CHURN_MIN
 DEFAULT_LABEL_MODEL = "gemini-flash-next"
 
+PACKET_VERSION = 2
 TRIVIAL_MAX_USER_TURNS = 1  # Sessions with <= 1 user turn...
 TRIVIAL_MAX_ACTIVE_SECONDS = 180  # ...and under 3 active minutes are not labelled.
 PACKET_LIMITS = types.MappingProxyType(
@@ -128,16 +129,16 @@ _UNICODE_WORD_RE = re.compile(r"[^\W_]{2,}")
 # Packets
 # --------------------------------------------------------------------------------------------------------------------
 def source_stamp(path: pathlib.Path) -> dict[str, int]:
-    """Return the transcript file identity (mtime in nanoseconds and size) for cache freshness.
+    """Return the transcript file identity and packet version for cache freshness.
 
     Args:
         path: Path to the transcript file.
 
     Returns:
-        A dict containing ``mtime_ns`` and ``size``.
+        A dict containing ``mtime_ns``, ``size``, and ``packet``.
     """
     stat = path.stat()
-    return {"mtime_ns": stat.st_mtime_ns, "size": stat.st_size}
+    return {"mtime_ns": stat.st_mtime_ns, "size": stat.st_size, "packet": PACKET_VERSION}
 
 
 def is_trivial(session: analyze_sessions.Session) -> bool:
@@ -238,8 +239,6 @@ def _render_packet_failures(session: analyze_sessions.Session) -> list[str]:
     lines.append("## Repeats")
     repeats = [f"`{key}` failed {count}×" for key, count in session.repeated_failures.most_common(8)]
     lines.append("- " + ("; ".join(repeats) if repeats else "no command failed twice"))
-    retry_desc = ", ".join(f"{tool} ×{count}" for tool, count in session.retry_tools.most_common()) or "none"
-    lines.append(f"- identical consecutive calls: {session.retries} ({retry_desc})")
     lines.append("")
     return lines
 
@@ -257,8 +256,7 @@ def _render_packet_pressure(session: analyze_sessions.Session) -> list[str]:
         (
             f"compactions {session.compactions} · API errors {len(session.api_errors)} · "
             f"sandbox blocks {len(session.sandbox_blocked)} · longest autonomous streak {session.max_streak} "
-            f"tool calls · polling calls {session.polls} · "
-            f"tokens in/out {session.input_tokens:,}/{session.output_tokens:,}"
+            f"tool calls · tokens in/out {session.input_tokens:,}/{session.output_tokens:,}"
         ),
         (
             f"dev loop: {dev_loop['edits']} edits, {dev_loop['checks_run']} verification runs "
@@ -1241,20 +1239,16 @@ def status(args: argparse.Namespace) -> str:
 def build_parser() -> argparse.ArgumentParser:
     """Build and return the argument parser for the ``review_cards.py`` CLI."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.set_defaults(verbose=False, brain=None, started_since=None, include_cli=False)
-    common = argparse.ArgumentParser(add_help=False)
-    common.set_defaults(started_since=None)
-    common.add_argument("--days", type=int, default=30, help="look-back window in days (0 = all time)")
-    common.add_argument("--since", help="start date YYYY-MM-DD (overrides --days)")
-    common.add_argument("--until", help="end date YYYY-MM-DD (inclusive)")
-    common.add_argument("--brain", type=pathlib.Path, action="append", help="brain directory to scan (repeatable)")
-    common.add_argument("--workspace", help="only sessions whose inferred workspace contains this text")
-    common.add_argument("--include-subagents", action="store_true")
-    common.add_argument(
-        "--include-cli",
-        action="store_true",
-        help="include ~/.gemini/antigravity-cli/brain sessions, including headless agy --print runs",
+    parser.set_defaults(
+        verbose=False,
+        brain=None,
+        started_since=None,
+        include_cli=False,
+        include_automated=False,
+        exclude_session=[],
     )
+    common = argparse.ArgumentParser(add_help=False)
+    analyze_sessions.add_scope_arguments(common, default_days=30)
     common.add_argument("-v", "--verbose", action="store_true")
 
     sub = parser.add_subparsers(dest="mode", required=True)

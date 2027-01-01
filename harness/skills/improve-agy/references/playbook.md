@@ -10,6 +10,7 @@ metric that should move. The item format itself is defined in SKILL.md ("Output 
 - [Pattern → fix table](#pattern--fix-table)
 - [Cost levers (section 6)](#cost-levers-section-6)
 - [Rule snippet template](#rule-snippet-template)
+- [When the rule already exists](#when-the-rule-already-exists)
 - [When the fix is a skill](#when-the-fix-is-a-skill)
 - [Escalation when an action did not work](#escalation-when-an-action-did-not-work)
 
@@ -19,6 +20,7 @@ metric that should move. The item format itself is defined in SKILL.md ("Output 
 |---|---|---|
 | Global rule | `~/.gemini/config/AGENTS.md` (or `GEMINI.md`), always loaded | Preferences that hold in every workspace (tone, tooling bans, approval habits) |
 | Workspace rule | `<repo>/AGENTS.md`, `<repo>/.agents/rules/*.md` | How to build/test/run this project, naming, review gates |
+| Agent definition | `~/.gemini/config/agents/<name>.md` (or the worker brief that points at it) | Behaviour of one worker role, e.g. `swe`. Only that role re-reads it, so price it with the role's factor from section 1's role table |
 | Skill | `~/.gemini/skills/<name>/SKILL.md` (user-invokable as `/<name>`), create with `/skill-creator` | Multi-step procedures the user keeps re-explaining |
 | `/learn` | Built-in command | Persist a single correction right after it happens |
 | Hook | `~/.gemini/config/hooks.json` (`PreToolUse`, `PostToolUse`, `Stop`, `SessionStart`) | Mechanical guards (block a command pattern, inject context at session start, refuse to stop with tests running) |
@@ -44,8 +46,9 @@ metric that should move. The item format itself is defined in SKILL.md ("Output 
 | Sandbox blocks on the same path/binary in ≥ 3 sessions | Tool needs network or files outside the workspace | Rule describing the one-step `BypassSandbox` pattern for that command, or move data into the workspace; never recommend evading the sandbox |
 | `Operation not permitted` on a binary (Santa) | Blocked binary | Rule with the allowed alternative (`uv tool run`, `brew reinstall`), consistent with the user's Santa rules |
 | Tool errors `file does not exist` / `path is a directory` | Guessing paths | Habit: list the directory before reading; rule "resolve paths with `ls`/`find` before `read_file` outside the workspace" |
-| Retries of `edit_file` with identical args | Target text mismatch | Habit: re-read the target lines before editing; prefer smaller targets |
-| Polling > 5 per session | Manual task polling | Habit: `run_command` with `NotificationTimeoutSeconds`, `schedule` with `TimerCondition`, stop calling `manage_task status` in loops |
+| Retries with nothing in between (`events --repeat`, `between` = `nothing`) | The same call issued again without new information | For `edit_file`: re-read the target lines before editing and prefer smaller targets. Read the `before` block first: a failure right after a `fresh read` is not a stale-read problem |
+| Re-checks after wake-up, board calls (informational rows) | Expected behaviour: the agent re-reads state after a notification | No item. A rule against them would forbid correct behaviour |
+| Polling > 5 per session (`manage_task` status/list) | Manual task polling | Habit: `run_command` with `NotificationTimeoutSeconds`, `schedule` with `TimerCondition`, stop calling `manage_task status` in loops |
 | Compactions ≥ 1 per session, huge input tokens | Context pressure from large tool outputs | Habits: pipe long outputs through `head`/`tail`/`grep`, write results to scratch files, delegate reading to `research` subagents, `/compact` at milestones, split long sessions by task |
 | Low cache hit ratio (< 60%) | Fresh conversations for tiny tasks, rules edited mid-session | Habit: continue the same conversation for follow-ups; batch rule edits |
 | Subagent tokens ≫ main-session tokens with little merged output | Over-delegation or oversized swarms | Habit: fewer, better-briefed workers; use `flash` models for read-only research |
@@ -93,6 +96,21 @@ Example derived from a recurring "no, use uv tool run" correction:
 - Applies to commands, scripts, MCP configs and docs you write.
 ```
 
+## When the rule already exists
+
+A `rules` hit means the instruction is written down somewhere. Decide by who loads it and whether it worked:
+
+| Finding | Next step |
+|---|---|
+| The failing sessions do not load it (`By role` names a role whose files lack it) | Add it where that role reads it (the agent definition or the worker brief), priced with that role's factor. Leave the global file alone |
+| They load it and the rate fell after it went live | Keep it. Note the drop under "What is working" |
+| They load it and the rate did not fall | Escalate the mechanism (hook, script, skill) or rewrite the line. A second copy of the same text changes nothing |
+| The events sit in one model (`By model`) | The model choice is the lever. Report the split and leave the rule as it is |
+
+Compare before and after by running the same `events` query with and without `--event-since <go-live day>`. Take the
+go-live day from transcripts or the ledger, not from the file's modification time
+([signals.md](signals.md#event-queries-events)).
+
 ## When the fix is a skill
 
 A "create a skill" item needs more than a name. Before proposing one:
@@ -117,5 +135,6 @@ Digest sections 9–10 show the previous actions and the metric deltas. When a r
 | Skill | Not invoked (check slash usage in section 7) | Make the description trigger on the user's actual phrasing; mention the slash command in the rule |
 | Hook | Hook errors in section 3 (`JSON hook … failed`) | Fix the hook command and keep it < 150 ms |
 
-Record the escalation as a new action line in `~/.gemini/improve-agy/actions.md` and leave the old one unchecked
-with a short note.
+Record the escalation as a new action line (`actions add`) and annotate the old one with
+`actions note <n> "<what you saw>"`. Close an item that a later check overturns with
+`actions withdraw <n> "<reason>"`.

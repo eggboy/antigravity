@@ -11,6 +11,7 @@ import pathlib
 import re
 from collections.abc import Callable
 
+import analyze_sessions
 import conftest
 import transcript_builder
 
@@ -127,12 +128,17 @@ def test_snapshot_goes_to_fake_home_and_yields_deltas(
     _basic_session().write(brain, CONV_ID)
     snapshots = state_dir / "snapshots"
     snapshots.mkdir(parents=True)
-    previous = {"generated_at": "2026-01-01T00:00:00+00:00", "coverage": {"sessions": 5}}
-    (snapshots / "20260101T000000-d0.json").write_text(json.dumps(previous), encoding="utf-8")
+    previous = {
+        "generated_at": "2026-01-01T00:00:00+00:00",
+        "snapshot_schema": analyze_sessions.SNAPSHOT_SCHEMA,
+        "coverage": {"sessions": 5},
+    }
+    suffix = analyze_sessions.snapshot_suffix(0)
+    (snapshots / f"20260101T000000-{suffix}").write_text(json.dumps(previous), encoding="utf-8")
 
     digest = run_report(snapshot=True).digest
 
-    assert len(list(snapshots.glob("*-d0.json"))) == 2
+    assert len(list(snapshots.glob(f"*-{suffix}"))) == 2
     assert "Previous snapshot: 2026-01-01T00:00:00+00:00" in digest
     assert re.search(r"^\| sessions \| 5 \| 1 \| -4 \|$", digest, flags=re.MULTILINE)
 

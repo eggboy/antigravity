@@ -219,9 +219,12 @@ def test_summary_digest_session_view_and_tracked_metrics(
     snapshots.mkdir(parents=True)
     previous = {
         "generated_at": "2026-01-01T00:00:00+00:00",
+        "snapshot_schema": analyze_sessions.SNAPSHOT_SCHEMA,
         "friction_rates": {"rapid_followups_pct": 10.0, "rapid_repeats_pct": 5.0},
     }
-    (snapshots / "20260101T000000-d0.json").write_text(json.dumps(previous), encoding="utf-8")
+    (snapshots / f"20260101T000000-{analyze_sessions.snapshot_suffix(0)}").write_text(
+        json.dumps(previous), encoding="utf-8"
+    )
 
     run = run_report(snapshot=True)
     summary = run.summary

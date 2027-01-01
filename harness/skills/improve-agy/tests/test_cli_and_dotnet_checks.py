@@ -126,7 +126,7 @@ def test_report_excludes_cli_brain_by_default_unless_opted_in_or_explicit(
     assert explicit_ids == {CLI_CONV}
 
 
-def test_report_include_cli_skips_snapshots(
+def test_report_include_cli_uses_separate_snapshot_chain(
     home: pathlib.Path,
     brain: pathlib.Path,
     state_dir: pathlib.Path,
@@ -137,16 +137,28 @@ def test_report_include_cli_skips_snapshots(
     _sample_session("headless cli session").write(cli_brain, CLI_CONV)
     snapshots = state_dir / "snapshots"
     snapshots.mkdir(parents=True)
-    (snapshots / "20260101T000000-d0.json").write_text(
-        json.dumps({"generated_at": "2026-01-01T00:00:00+00:00", "coverage": {"sessions": 5}}),
+    default_suffix = analyze_sessions.snapshot_suffix(0, brains="default")
+    cli_suffix = analyze_sessions.snapshot_suffix(0, brains="default+cli")
+    (snapshots / f"20260101T000000-{default_suffix}").write_text(
+        json.dumps(
+            {
+                "generated_at": "2026-01-01T00:00:00+00:00",
+                "snapshot_schema": analyze_sessions.SNAPSHOT_SCHEMA,
+                "coverage": {"sessions": 5},
+            }
+        ),
         encoding="utf-8",
     )
 
-    digest = run_report("--include-cli", snapshot=True).digest
+    first = run_report("--include-cli", snapshot=True).digest
+    second = run_report("--include-cli", snapshot=True).digest
 
-    assert len(list(snapshots.glob("*-d0.json"))) == 1
-    assert "Snapshot skipped:" in digest
-    assert "--include-cli" in digest
+    assert default_suffix != cli_suffix
+    assert "No earlier snapshot" in first
+    assert "default+cli" in first
+    assert "Previous snapshot:" in second
+    assert len(list(snapshots.glob(f"*-{default_suffix}"))) == 1
+    assert len(list(snapshots.glob(f"*-{cli_suffix}"))) == 2
 
 
 def test_review_cards_parser_supports_include_cli(tmp_path: pathlib.Path) -> None:

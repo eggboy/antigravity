@@ -539,7 +539,7 @@ def ingest(args: argparse.Namespace) -> str:
     if args.index is not None and args.index.is_file():
         for packet in json.loads(args.index.read_text(encoding="utf-8")).get("packets", []):
             index_sources[packet["conv_id"]] = packet["source"]
-    brains = args.brain or [brain for brain in analyze_sessions.DEFAULT_BRAINS if brain.is_dir()]
+    brains = args.brain or analyze_sessions.default_brains(include_cli=True)
     stored = 0
     rejected: list[str] = []
     for card_file in sorted(args.cards_dir.glob("*.json")):
@@ -1241,7 +1241,7 @@ def status(args: argparse.Namespace) -> str:
 def build_parser() -> argparse.ArgumentParser:
     """Build and return the argument parser for the ``review_cards.py`` CLI."""
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.set_defaults(verbose=False, brain=None, started_since=None)
+    parser.set_defaults(verbose=False, brain=None, started_since=None, include_cli=False)
     common = argparse.ArgumentParser(add_help=False)
     common.set_defaults(started_since=None)
     common.add_argument("--days", type=int, default=30, help="look-back window in days (0 = all time)")
@@ -1250,6 +1250,11 @@ def build_parser() -> argparse.ArgumentParser:
     common.add_argument("--brain", type=pathlib.Path, action="append", help="brain directory to scan (repeatable)")
     common.add_argument("--workspace", help="only sessions whose inferred workspace contains this text")
     common.add_argument("--include-subagents", action="store_true")
+    common.add_argument(
+        "--include-cli",
+        action="store_true",
+        help="include ~/.gemini/antigravity-cli/brain sessions, including headless agy --print runs",
+    )
     common.add_argument("-v", "--verbose", action="store_true")
 
     sub = parser.add_subparsers(dest="mode", required=True)
@@ -1300,12 +1305,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     """
     args = build_parser().parse_args(argv)
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.WARNING)
-    if args.mode in ("packets", "ingest", "status"):
-        args.brain = (
-            args.brain
-            or [brain for brain in analyze_sessions.DEFAULT_BRAINS if brain.is_dir()]
-            or list(analyze_sessions.DEFAULT_BRAINS)
-        )
+    if args.mode in ("packets", "status"):
+        args.brain = args.brain or analyze_sessions.default_brains(include_cli=args.include_cli)
+    elif args.mode == "ingest":
+        # Always search the CLI brain so cards produced by `packets --include-cli` find their transcripts.
+        args.brain = args.brain or analyze_sessions.default_brains(include_cli=True)
     exit_code = 0
     if args.mode == "packets":
         text = write_packets(args)

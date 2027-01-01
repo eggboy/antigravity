@@ -7,22 +7,22 @@ for full option descriptions.
 ## CLI summary
 
 ```text
-review_cards.py packets <scope-flags> --out-dir DIR [--include-subagents] [--max-label 60] [--force]
+review_cards.py packets <scope-flags> --out-dir DIR [--include-subagents] [--include-cli] [--max-label 60] [--force]
 review_cards.py label --packets DIR --out DIR [--jobs 4] [--model gemini-flash-next] [--effort LEVEL] [--force]
 review_cards.py ingest DIR [--index packets/index.json] [--model NAME] [--brain DIR]
-review_cards.py status <scope-flags> [--include-subagents]
+review_cards.py status <scope-flags> [--include-subagents] [--include-cli]
 
 analyze_sessions.py report <scope-flags> [common options] [--no-snapshot] [--json]
 analyze_sessions.py session ID <scope-flags> [common options]        (all time by default)
 analyze_sessions.py actions add TEXT | list | done N [NOTE]          (no scope flags or options)
   <scope-flags>:   --days N (0 = all) | --since/--until YYYY-MM-DD (UTC, by last step)
                    --workspace TEXT | --brain DIR (repeatable)
-  common options:  --started-since YYYY-MM-DD[THH:MM] (local) | --include-subagents | --out-dir DIR
-                   --max-excerpts N | -v
+  common options:  --started-since YYYY-MM-DD[THH:MM] (local) | --include-subagents | --include-cli
+                   --out-dir DIR | --max-excerpts N | -v
 ```
 
-`--started-since` applies to `analyze_sessions.py` only; `review_cards.py` accepts `<scope-flags>` and
-`--include-subagents`.
+`--started-since` applies to `analyze_sessions.py` only; `review_cards.py` accepts `<scope-flags>`,
+`--include-subagents`, and `--include-cli`.
 
 ## Outputs and state files
 
@@ -31,8 +31,8 @@ analyze_sessions.py actions add TEXT | list | done N [NOTE]          (no scope f
   and aggregated review cards.
 - `~/.gemini/improve-agy/cards/<conv_id>.json`: cached review cards keyed by transcript mtime and size.
 - `~/.gemini/improve-agy/snapshots/<timestamp>-d<days>.json`: baselines for section 9 deltas. Filtered runs
-  (`--workspace`, `--since`/`--until`, `--started-since`, `--include-subagents`, `--brain`) skip snapshots so baselines
-  stay comparable.
+  (`--workspace`, `--since`/`--until`, `--started-since`, `--include-subagents`, `--include-cli`, `--brain`) skip
+  snapshots so baselines stay comparable.
 - `~/.gemini/improve-agy/actions.md`: follow-up ledger shown in digest section 10.
 
 ## Troubleshooting

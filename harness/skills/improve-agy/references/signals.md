@@ -20,11 +20,11 @@ the trend in digest section 9 over absolute values.
 ## Source data
 
 - One session = one `<brain>/<conversation-id>/.system_generated/logs/transcript.jsonl` (compact transcript).
-  Brains scanned by default: `~/.gemini/jetski/brain`, `~/.gemini/antigravity/brain`,
-  `~/.gemini/antigravity-ide/brain` and `~/.gemini/antigravity-cli/brain` (agy CLI sessions; improve-agy's own
-  headless labelling runs land here and are excluded as `tooling` by their first line). When the same conversation id
-  appears in more than one brain, the copy with the newest mtime wins (ties go to the earlier brain in the default
-  list).
+  Brains scanned by default: `~/.gemini/jetski/brain`, `~/.gemini/antigravity/brain`, and
+  `~/.gemini/antigravity-ide/brain`. `~/.gemini/antigravity-cli/brain` (agy CLI sessions, including headless
+  `agy --print` runs; improve-agy's own labelling runs land here and are excluded as `tooling` by their first line) is
+  excluded by default and requires `--include-cli` (or an explicit `--brain`). When the same conversation id appears in
+  more than one brain, the copy with the newest mtime wins (ties go to the earlier brain in the default list).
 - Step types used: `USER_INPUT` (user turn), `PLANNER_RESPONSE` (agent turn; carries `tool_calls`,
   `input_tokens` / `output_tokens` / `cache_read_tokens` and, since 2026-11-17, `model`), `GENERIC` from source
   `MODEL` (tool output; newer transcripts add `exit_code` on shell results), `CHECKPOINT` (context compaction),
@@ -68,7 +68,7 @@ the trend in digest section 9 over absolute values.
 | Compaction | `CHECKPOINT` step ("Resuming from a compaction") | ≥ 1 per session on average, or any session with ≥ 3 | Oversized tool outputs → `head`/`tail`/`grep`, scratch files, research subagents, `/compact` at milestones |
 | API error | `ERROR_MESSAGE` with an error or `error_code`; grouped by status name and HTTP code, e.g. `UNAVAILABLE (503)`, `RESOURCE_EXHAUSTED (429)`, then stream timeouts by normalized text | Clustered in specific sessions or during fan-out | Quota pressure → fewer parallel subagents, lighter models for research, retry later |
 | Unfinished session | Last step is a user turn, a `RUNNING` tool, an `ask_question`, or a tool error | > 25% of sessions | Abandoned runs → `/goal` for long tasks, `Stop` hook while tests run; cancelled runs → read why |
-| Edit→fail cycle (dev loop) | One or more edits (`edit_file`, `write_file`, …) followed, before the next user turn, by a failing verification command (`go test`, `pytest`, `ruff`, `mvn`, `make test`, `npm run build`, `terraform validate`, …; see `CHECK_KEYS` / `is_check_command`). Checks the sandbox refused to run are ignored. `max_fix_attempts` = longest run of consecutive failing checks with edits in between; `ended_red` = the session's last executed check failed | > 8 cycles per 100 edits; any session with ≥ 3 consecutive failing fixes | Guess-and-check loop → rule: read the failing assertion or compiler line before the next edit; workspace rule with the exact test command; after two red runs, stop and report |
+| Edit→fail cycle (dev loop) | One or more edits (`edit_file`, `write_file`, …) followed, before the next user turn, by a failing verification command (`go test`, `pytest`, `ruff`, `mvn`, `make test`, `npm run build`, `terraform validate`, `dotnet test`, `agmod task-check`, …; see `CHECK_KEYS` / `is_check_command`). Checks the sandbox refused to run are ignored. `max_fix_attempts` = longest run of consecutive failing checks with edits in between; `ended_red` = the session's last executed check failed | > 8 cycles per 100 edits; any session with ≥ 3 consecutive failing fixes | Guess-and-check loop → rule: read the failing assertion or compiler line before the next edit; workspace rule with the exact test command; after two red runs, stop and report |
 | Pasted-log user turn | User turn longer than 4,000 characters | > 5% of user turns, or in the heaviest sessions | Attach a file or a scratch path instead of pasting; rule to summarize logs with `grep`/`tail` first |
 | Late context growth | Median context (input + cache-read tokens per agent turn) of the last quarter of turns ÷ first quarter, sessions ≥ 20 turns and peak context ≥ 200k tokens | ratio ≥ 3 | Long tool outputs accumulating → `head`/`tail`/scratch files, research subagents, `/compact` at milestones, split the task |
 | Read / edit churn | Same file read ≥ 3× or edited ≥ 4× in one session | Any file in ≥ 2 sessions | Read with line ranges once and keep notes in scratch; for edit churn, plan the change before editing or use one larger edit |

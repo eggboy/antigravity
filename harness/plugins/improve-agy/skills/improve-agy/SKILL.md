@@ -219,6 +219,8 @@ enough failed calls to pay back. Run every item adding always-loaded text throug
 - Cards are advisory: a `confidence: low` card cannot be sole evidence, and a card never overrides a deterministic
   count.
 - Exclude subagent / swarm-worker sessions unless the user asks about delegation (`--include-subagents`).
+- Exclude `antigravity-cli` sessions (`~/.gemini/antigravity-cli/brain`, including headless `agy --print` runs) by
+  default unless `--include-cli` is passed.
 - Report friction neutrally; the goal is the fix, not a grade.
 
 ## References and troubleshooting

@@ -46,8 +46,24 @@ DEFAULT_BRAINS: tuple[pathlib.Path, ...] = (
     pathlib.Path.home() / ".gemini" / "jetski" / "brain",
     pathlib.Path.home() / ".gemini" / "antigravity" / "brain",
     pathlib.Path.home() / ".gemini" / "antigravity-ide" / "brain",
-    pathlib.Path.home() / ".gemini" / "antigravity-cli" / "brain",  # agy CLI sessions, including headless --print runs.
 )
+# agy CLI sessions, including headless --print runs; excluded unless --include-cli is passed.
+CLI_BRAIN: pathlib.Path = pathlib.Path.home() / ".gemini" / "antigravity-cli" / "brain"
+
+
+def default_brains(*, include_cli: bool = False) -> list[pathlib.Path]:
+    """Return existing default brain directories, or all candidates when none exist.
+
+    Args:
+        include_cli: When True, include ``CLI_BRAIN`` (``~/.gemini/antigravity-cli/brain``).
+
+    Returns:
+        Existing brain directories in priority order, falling back to the full candidate tuple.
+    """
+    candidates = (*DEFAULT_BRAINS, CLI_BRAIN) if include_cli else DEFAULT_BRAINS
+    return [brain for brain in candidates if brain.is_dir()] or list(candidates)
+
+
 STATE_DIR = pathlib.Path.home() / ".gemini" / "improve-agy"
 ACTIONS_FILE = STATE_DIR / "actions.md"
 RULES_FILES: tuple[pathlib.Path, ...] = (
@@ -140,8 +156,15 @@ CHECK_KEYS = frozenset(
         "terraform validate",
         "terraform plan",
         "claat export",
+        "dotnet build",
+        "dotnet test",
+        "dotnet vstest",
+        "agmod task-check",
+        "agmod doctor",
+        "agmod leak-scan",
     }
 )
+AGMOD_MIGRATE_CHECK_SUBCOMMANDS = frozenset({"verify-tests", "verify-model", "verify-runtime", "canary", "review"})
 CHECK_WORDS_RE = re.compile(
     r"\b(test|tests|lint|vet|build|compile|typecheck|type-check|validate|verify|check|package)\b"
 )
@@ -159,6 +182,11 @@ def is_check_command(command: str, key: str) -> bool:
     """
     if key in CHECK_KEYS:
         return True
+    if key == "dotnet format":
+        return "--verify-no-changes" in _first_command_tokens(command)[2:]
+    if key == "agmod migrate":
+        tokens = _first_command_tokens(command)
+        return len(tokens) > 2 and tokens[2] in AGMOD_MIGRATE_CHECK_SUBCOMMANDS
     head = key.split(" ")[0]
     if head in {"make", "go", "cargo", "npm", "pnpm", "yarn", "bazel", "blaze", "tsc", "ruff"}:
         return bool(CHECK_WORDS_RE.search(command))
@@ -204,6 +232,8 @@ SUBCOMMAND_BINARIES = frozenset(
         "skillshare",
         "mvnw",
         "gradlew",
+        "dotnet",
+        "agmod",
     }
 )
 IGNORED_PATH_PREFIXES = (
@@ -928,18 +958,8 @@ def display_command(command: str) -> str:
     return _unmask(stripped, groups).strip()
 
 
-def command_key(command: str) -> str:
-    """Normalize a shell command line to ``binary [subcommand]`` for grouping.
-
-    Skips leading ``cd``/``export``/``VAR=value`` segments and wrapper tokens (``time``, ``sudo``, ``env``,
-    ``uv run``, ``uv tool run``) so the key names the program that did the work.
-
-    Args:
-        command: Raw shell command line.
-
-    Returns:
-        Normalized grouping key such as ``pytest``, ``git status``, ``python3 (inline)``, or ``(shell only)``.
-    """
+def _first_command_tokens(command: str) -> list[str]:
+    """Return unwrapped tokens for the first non-setup command segment, or empty if shell-only."""
     masked, groups = _mask_substitutions(command)
     segments = [segment.strip() for segment in re.split(r"&&|\|\||;|\|", masked) if segment.strip()]
     for segment in segments:
@@ -953,15 +973,33 @@ def command_key(command: str) -> str:
             continue
         if ASSIGNMENT_RE.match(tokens[0]):
             continue
-        if tokens[0] in SHELL_KEYWORDS:
-            return "(shell control flow)"  # Control-flow blocks run work inside, keyed separately.
-        binary = pathlib.Path(tokens[0]).name
-        if binary in {"python", "python3"} and len(tokens) > 1 and tokens[1] in {"-", "-c"}:
-            return f"{binary} (inline)"
-        if binary in SUBCOMMAND_BINARIES and len(tokens) > 1 and not tokens[1].startswith(("/", "-")):
-            return f"{binary} {tokens[1]}"
-        return binary
-    return "(shell only)"
+        return tokens
+    return []
+
+
+def command_key(command: str) -> str:
+    """Normalize a shell command line to ``binary [subcommand]`` for grouping.
+
+    Skips leading ``cd``/``export``/``VAR=value`` segments and wrapper tokens (``time``, ``sudo``, ``env``,
+    ``uv run``, ``uv tool run``) so the key names the program that did the work.
+
+    Args:
+        command: Raw shell command line.
+
+    Returns:
+        Normalized grouping key such as ``pytest``, ``git status``, ``python3 (inline)``, or ``(shell only)``.
+    """
+    tokens = _first_command_tokens(command)
+    if not tokens:
+        return "(shell only)"
+    if tokens[0] in SHELL_KEYWORDS:
+        return "(shell control flow)"  # Control-flow blocks run work inside, keyed separately.
+    binary = pathlib.Path(tokens[0]).name
+    if binary in {"python", "python3"} and len(tokens) > 1 and tokens[1] in {"-", "-c"}:
+        return f"{binary} (inline)"
+    if binary in SUBCOMMAND_BINARIES and len(tokens) > 1 and not tokens[1].startswith(("/", "-")):
+        return f"{binary} {tokens[1]}"
+    return binary
 
 
 def _unwrap(tokens: Sequence[str]) -> list[str]:
@@ -3287,8 +3325,8 @@ def save_snapshot(summary: Mapping[str, Any], args: argparse.Namespace) -> dict[
     """Persist this run's summary and compute deltas against the previous same-window snapshot.
 
     Snapshots are only comparable when they cover the same population, so filtered runs (``--workspace``,
-    ``--since``/``--until``, ``--started-since``, ``--include-subagents``, custom ``--brain``) neither write nor read
-    a baseline.
+    ``--since``/``--until``, ``--started-since``, ``--include-subagents``, ``--include-cli``, custom ``--brain``)
+    neither write nor read a baseline.
 
     Args:
         summary: Aggregated report dictionary to persist.
@@ -3305,6 +3343,7 @@ def save_snapshot(summary: Mapping[str, Any], args: argparse.Namespace) -> dict[
             ("--since/--until", args.since or args.until),
             ("--started-since", args.started_since),
             ("--include-subagents", args.include_subagents),
+            ("--include-cli", args.include_cli),
             ("--brain", args.brain_overridden),
         )
         if active
@@ -3396,6 +3435,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="treat subagent/worker conversations as sessions",
     )
     common.add_argument(
+        "--include-cli",
+        action="store_true",
+        help="include ~/.gemini/antigravity-cli/brain sessions, including headless agy --print runs",
+    )
+    common.add_argument(
         "--out-dir",
         type=pathlib.Path,
         default=STATE_DIR / "out",
@@ -3470,7 +3514,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.days is None:
         args.days = 0 if args.mode == "session" else 30  # Per-mode defaults; parents=[common] share one Action.
     args.brain_overridden = bool(args.brain)
-    args.brain = args.brain or [brain for brain in DEFAULT_BRAINS if brain.is_dir()] or list(DEFAULT_BRAINS)
+    args.brain = args.brain or default_brains(include_cli=args.include_cli)
 
     sessions = load_sessions(args)
     if args.mode == "session":

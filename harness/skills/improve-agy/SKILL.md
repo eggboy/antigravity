@@ -3,7 +3,7 @@ name: improve-agy
 description: Run a workflow to mine local Antigravity and Jetski transcripts for friction and cost patterns, check each candidate fix against the events it would change, ROI-gate it, and produce verified action items (rule, skill, hook, automation, or habit). Use for /improve-agy, questions about what to improve when working with the agent, checking whether earlier actions moved their metrics, or turning past sessions into an action list. DO NOT use for code review, debugging the current task, or saving a single correction (use /learn).
 compatibility: Requires local Antigravity or Jetski transcripts (~/.gemini/*/brain) and Python >=3.12 (uv optional; agy CLI optional for headless labelling).
 metadata:
-  version: 0.6.0
+  version: 0.6.1
 ---
 
 # improve-agy

@@ -1589,7 +1589,7 @@ def load_session_scope(
         session
         for session in eligible
         if (since is None or (session.ended is not None and session.ended >= since))
-        and (until is None or (session.started is not None and session.started <= until))
+        and (until is None or (session.started is not None and session.started < until))
         and (started_since is None or (session.started is not None and session.started >= started_since))
     ]
 
@@ -1739,14 +1739,17 @@ def _coerce_started_since(value: datetime.datetime | str | None) -> datetime.dat
     return _parse_started_since(value)
 
 
+def _local_midnight(raw: str, *, day_offset: int = 0) -> datetime.datetime:
+    """Parse ``YYYY-MM-DD`` as local midnight, optionally shifted by whole calendar days."""
+    day = datetime.date.fromisoformat(raw) + datetime.timedelta(days=day_offset)
+    return datetime.datetime.combine(day, datetime.time.min).astimezone()
+
+
 def _window(args: argparse.Namespace) -> tuple[datetime.datetime | None, datetime.datetime | None]:
-    until = (
-        datetime.datetime.fromisoformat(args.until).replace(tzinfo=datetime.UTC) + datetime.timedelta(days=1)
-        if args.until
-        else None
-    )
+    """Return ``(since, until)`` bounds; ``--since`` and ``--until`` are local dates with exclusive ``until``."""
+    until = _local_midnight(args.until, day_offset=1) if args.until else None
     if args.since:
-        return datetime.datetime.fromisoformat(args.since).replace(tzinfo=datetime.UTC), until
+        return _local_midnight(args.since), until
     if args.days is not None and args.days > 0:
         return datetime.datetime.now(datetime.UTC) - datetime.timedelta(days=args.days), until
     return None, until
@@ -3970,8 +3973,8 @@ def add_scope_arguments(parser: argparse.ArgumentParser, *, default_days: int | 
         default=default_days,
         help="look-back window in days (0 = all time; default %(default)s)",
     )
-    parser.add_argument("--since", help="start date YYYY-MM-DD (overrides --days)")
-    parser.add_argument("--until", help="end date YYYY-MM-DD (inclusive)")
+    parser.add_argument("--since", help="local start date YYYY-MM-DD, from local midnight (overrides --days)")
+    parser.add_argument("--until", help="local end date YYYY-MM-DD (inclusive, through local end of day)")
     parser.add_argument(
         "--started-since",
         type=_parse_started_since,

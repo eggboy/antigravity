@@ -19,7 +19,7 @@ analyze_sessions.py events <scope-flags> <selectors> [--kind user|subagent|autom
 analyze_sessions.py rules --grep REGEX [--root DIR] [--json]
 analyze_sessions.py actions add TEXT | list | done N [NOTE] | note N TEXT | applied N [WHERE] | withdraw N REASON
 analyze_sessions.py brains add DIR | list
-  <scope-flags>:   --days N (0 = all) | --since/--until YYYY-MM-DD (UTC, by last step)
+  <scope-flags>:   --days N (0 = all) | --since/--until YYYY-MM-DD (local, by last step)
                    --started-since YYYY-MM-DD[THH:MM] (local, by first step)
                    --workspace TEXT | --brain DIR (repeatable) | --exclude-session ID (repeatable)
                    --include-subagents | --include-cli | --include-automated

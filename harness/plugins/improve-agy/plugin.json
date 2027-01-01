@@ -2,7 +2,7 @@
   "name": "improve-agy",
   "displayName": "Improve agy",
   "description": "Mine local Antigravity and Jetski session transcripts for friction, check each candidate fix against the events it would change, and deliver up to 7 action items, each with evidence, a paste-ready fix and a verification metric.",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "author": { "name": "Jay Lee", "url": "https://github.com/eggboy" },
   "repository": "https://github.com/eggboy/antigravity",
   "suggestedPrompts": [

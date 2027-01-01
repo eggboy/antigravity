@@ -183,7 +183,7 @@ def brain_stat_summary(
             newest = mtime_dt
         in_window = (
             (since is None or mtime_dt >= since)
-            and (until is None or mtime_dt <= until)
+            and (until is None or mtime_dt < until)
             and (started_since is None or mtime_dt >= started_since)
         )
         if in_window:

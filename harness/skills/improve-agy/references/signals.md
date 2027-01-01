@@ -51,7 +51,8 @@ the trend in digest section 9 over absolute values.
   background task or a missing output cannot shift later pairings).
 - Timezone comes from `The current local time is: …+08:00` in the first user turn; UTC if absent.
 - Window: a session is in the window when its **last** step falls inside `--days` / `--since`; a long session that
-  started earlier is included whole. `--since` and `--until` are UTC dates. `--started-since` (local time) keeps only
+  started earlier is included whole. `--since` and `--until` are local calendar dates (`--since` starts at local
+  midnight; `--until` ends at local midnight of the next day). `--started-since` (local time) keeps only
   sessions whose first step is at or after it; use it to count what happened under a rule.
 - `--exclude-session <id>` (full id or prefix, repeatable) removes a session and every session below it. `report` and
   `packets` also exclude the conversation whose directory holds `--out-dir`, so a run never analyses itself.
